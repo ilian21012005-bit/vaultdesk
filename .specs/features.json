@@ -1,0 +1,125 @@
+{
+  "project": "vaultdesk",
+  "gate_cmd": "./scripts/check.sh",
+  "features": [
+    {
+      "id": "F01",
+      "title": "Project bootstrap & offline verification gate",
+      "priority": "P0",
+      "acceptance": [
+        "uv venv installs minimal deps (cryptography, starlette, uvicorn, python-multipart, pytest, httpx)",
+        "./scripts/check.sh runs ruff, ty, and pytest cleanly offline"
+      ],
+      "verify_cmd": "./scripts/check.sh",
+      "passes": true,
+      "commit": "bootstrap"
+    },
+    {
+      "id": "F02",
+      "title": "Domain core: Money (int cents), FTS5 sanitizer, CSV formula escaping & deadline extractor",
+      "priority": "P0",
+      "acceptance": [
+        "Money parses FR/US strings via Decimal into int cents and rejects floats/NaN/Infinity",
+        "FTS5 sanitizer neutralizes quotes, *, NEAR, col:, operators without crashing",
+        "CSV export neutralizer prefixes cells matching ^[=+\\-@\\t\\r]",
+        "Deterministic deadline/renewal & invoice amount extraction works on FR/EN text"
+      ],
+      "verify_cmd": "uv run pytest tests/test_domain.py -v",
+      "passes": false,
+      "commit": null
+    },
+    {
+      "id": "F03",
+      "title": "Crypto engine: Argon2id DEK wrapping, HKDF subkeys, AES-256-GCM AEAD",
+      "priority": "P0",
+      "acceptance": [
+        "Random 256-bit DEK wrapped by Argon2id KEK with salt/params in header",
+        "HKDF-SHA256 derives isolated subkeys k_db, k_blob, k_id, k_audit",
+        "AES-256-GCM seal/open enforces AAD tampering detection and wrong-passphrase rejection"
+      ],
+      "verify_cmd": "uv run pytest tests/test_crypto.py -v",
+      "passes": false,
+      "commit": null
+    },
+    {
+      "id": "F04",
+      "title": "Sealed SQLite FTS5 store, encrypted blobs & HMAC-chained audit log",
+      "priority": "P0",
+      "acceptance": [
+        "Zero plaintext DB or document bytes on disk; deserialize/serialize(name='main') with PRAGMA temp_store=MEMORY and assert not in_transaction",
+        "Atomic generational commits (tmp+fsync+replace+dir_fsync, keeps N-1) with flock",
+        "HMAC-chained audit.jsonl cross-checked against pinned (seq, head_mac); detects modification, truncation, and uncommitted crash tail",
+        "SHA-256 deduplication and integer-cent ledger idempotency verified"
+      ],
+      "verify_cmd": "uv run pytest tests/test_store.py -v",
+      "passes": false,
+      "commit": null
+    },
+    {
+      "id": "F05",
+      "title": "Sandboxed untrusted ingestion (bwrap+prlimit+pdftotext, CSV, OFX, Markdown) + Red-Team hostile fixtures",
+      "priority": "P0",
+      "acceptance": [
+        "PDF text extracted strictly inside bwrap (--unshare-all --clearenv --die-with-parent) + prlimit with incremental stdout byte cap and os.killpg timeout",
+        "CSV, OFX, and Markdown parsers handle hostile payloads cleanly",
+        "Red-Team hostile fixtures (path traversal filenames, malformed PDF, XSS payload, CSV injection, NaN/overflow, duplicates) all neutralized"
+      ],
+      "verify_cmd": "uv run pytest tests/test_ingest.py -v",
+      "passes": false,
+      "commit": null
+    },
+    {
+      "id": "F06",
+      "title": "Fast CLI (init, ingest, search, due, ledger, verify, export, serve)",
+      "priority": "P0",
+      "acceptance": [
+        "All CLI subcommands work end-to-end with exit codes and JSON output option",
+        "verify validates sealed snapshot, all blobs, and full audit HMAC chain",
+        "due supports optional --notify via notify-send safely without shell injection"
+      ],
+      "verify_cmd": "uv run pytest tests/test_cli.py -v",
+      "passes": false,
+      "commit": null
+    },
+    {
+      "id": "F07",
+      "title": "Hardened local Web API (127.0.0.1, per-launch cookie, exact Host/Origin port check, CSRF, CSP)",
+      "priority": "P0",
+      "acceptance": [
+        "One-time launch token exchanges for per-launch random HttpOnly SameSite=Strict cookie",
+        "Exact Host and Origin (including port) checks block DNS rebinding and cross-port localhost CSRF",
+        "State-changing routes require in-RAM X-CSRF-Token; strict CSP and nosniff headers set",
+        "Zero stacktrace leaks; downloads force attachment + application/octet-stream"
+      ],
+      "verify_cmd": "uv run pytest tests/test_web.py -v",
+      "passes": false,
+      "commit": null
+    },
+    {
+      "id": "F08",
+      "title": "Dark responsive Web UI (ui-pro) + real browser E2E QA (agent-browser)",
+      "priority": "P1",
+      "acceptance": [
+        "Clean dark responsive UI with live FTS5 search, upload, deadline timeline, ledger totals, tag filters, empty/loading/error states, keyboard shortcut (/)",
+        "Zero raw innerHTML; XSS payload inside ingested document renders harmlessly as text",
+        "agent-browser E2E script verifies login, ingest, search, XSS safety, export, and 0 console/network errors"
+      ],
+      "verify_cmd": "uv run pytest tests/test_web.py -v && ./scripts/e2e_browser_qa.sh",
+      "passes": false,
+      "commit": null
+    },
+    {
+      "id": "F09",
+      "title": "Quality Gate: AST mutation probe (/mutate >= 75%), aiws_anti_slop, security audit & cross-family review",
+      "priority": "P0",
+      "acceptance": [
+        "AST mutation probe kills >= 75% of mutants on core domain/crypto/store logic",
+        "aiws_anti_slop reports 0 critical/high findings",
+        "Security agent audit and cross-family reviewer findings fixed at root cause"
+      ],
+      "verify_cmd": "./scripts/check.sh",
+      "passes": false,
+      "commit": null
+    }
+  ]
+}
