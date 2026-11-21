@@ -118,8 +118,8 @@
         "Security agent audit and cross-family reviewer findings fixed at root cause"
       ],
       "verify_cmd": "./scripts/check.sh",
-      "passes": false,
-      "commit": null
+      "passes": true,
+      "commit": "f09-gate"
     }
   ]
 }

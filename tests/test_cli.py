@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import importlib
 import io
 import json
 import shutil
@@ -571,3 +572,54 @@ def test_cli_help_startup_time_and_no_web_import() -> None:
         check=False,
     )
     assert check_proc.returncode == 0, check_proc.stderr
+
+
+def test_ingest_rejects_oversized_file_before_reading_and_batches_transactions(
+    vault_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--vault", str(vault_env), "init", "--fast-kdf"]) == 0
+    capsys.readouterr()
+
+    # 1. Oversized file rejected via stat() before reading into RAM
+    cli_main_mod = importlib.import_module("vaultdesk.cli.main")
+    big_file = tmp_path / "huge.txt"
+    big_file.write_bytes(b"X" * 2048)
+    monkeypatch.setattr(cli_main_mod, "DEFAULT_MAX_INGEST_BYTES", 1024)
+
+    rc_big, big_res = _run_json(
+        ["--vault", str(vault_env), "--json", "ingest", str(big_file)],
+        capsys,
+    )
+    assert rc_big == 1
+    assert big_res["ok"] is False
+    assert "exceeds limit" in str(big_res["error"]).lower()
+
+    # 2. Batch transaction ingest seals only once for all parsed transactions
+    monkeypatch.setattr(cli_main_mod, "DEFAULT_MAX_INGEST_BYTES", 25 * 1024 * 1024)
+    csv_file = tmp_path / "statement.csv"
+    csv_file.write_text(
+        "date,payee,amount,currency,ref\n"
+        "2026-06-01,Shop A,-10.00,EUR,R1\n"
+        "2026-06-02,Shop B,-20.00,EUR,R2\n"
+        "2026-06-03,Shop C,-30.00,EUR,R3\n"
+        "2026-06-04,Shop D,-40.00,EUR,R4\n"
+        "2026-06-05,Shop E,-50.00,EUR,R5\n",
+        encoding="utf-8",
+    )
+
+    rc_csv, csv_res = _run_json(
+        ["--vault", str(vault_env), "--json", "ingest", str(csv_file)],
+        capsys,
+    )
+    assert rc_csv == 0
+    assert csv_res["ok"] is True
+    assert csv_res["transactions_added"] == 5
+    assert csv_res["transactions_skipped"] == 0
+
+    # Generation: 1 (init) + 1 (add_document) + 1 (add_ledger_entries_batch) == 3
+    with VaultStore.open_vault(vault_env, TEST_PASSPHRASE) as store:
+        assert store.generation == 3
+        assert len(store.list_ledger()) == 5

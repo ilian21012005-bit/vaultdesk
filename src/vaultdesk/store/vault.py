@@ -51,6 +51,7 @@ from vaultdesk.store.audit import (
 )
 
 SNAPSHOT_VERSION = 1
+MAX_ABS_AMOUNT_CENTS = 10**15
 _LOCK_FILENAME = "vault.lock"
 _KEY_MANIFEST_FILENAME = "vault.key.json"
 _AUDIT_FILENAME = "audit.jsonl"
@@ -227,6 +228,7 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     tmp_path = path.with_name(f"{path.name}.tmp")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
+        os.chmod(tmp_path, mode)
         _write_all(fd, data)
         os.fsync(fd)
     except BaseException:
@@ -240,8 +242,9 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
 
 
 def _acquire_lock(lock_path: Path) -> int:
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
+        os.chmod(lock_path, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         os.close(fd)
@@ -372,7 +375,7 @@ def _configure_memory_conn(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
 
 
-def _validate_iso_date(value: str, label: str) -> str:
+def _validate_iso_date(value: object, label: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{label} must be an ISO YYYY-MM-DD string")
     try:
@@ -380,6 +383,86 @@ def _validate_iso_date(value: str, label: str) -> str:
     except ValueError as exc:
         raise ValueError(f"Invalid ISO date for {label}: {value!r}") from exc
     return parsed.isoformat()
+
+
+def _validate_amount_cents(value: object) -> int:
+    if not _is_strict_int(value):
+        raise TypeError("amount_cents must be an int (never float)")
+    assert isinstance(value, int)
+    if abs(value) > MAX_ABS_AMOUNT_CENTS:
+        raise ValueError(f"amount_cents out of bounds: |{value}| exceeds {MAX_ABS_AMOUNT_CENTS}")
+    return value
+
+
+def _ledger_idempotency_key(
+    iso_date: str,
+    amount_cents: int,
+    norm_currency: str,
+    payee: str,
+    external_ref: str,
+) -> str:
+    key_material = (
+        f"{iso_date}|{amount_cents}|{norm_currency}|{payee.strip().lower()}|{external_ref.strip()}"
+    )
+    return hashlib.sha256(key_material.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedLedgerEntry:
+    idempotency_key: str
+    doc_id: int | None
+    entry_date: str
+    payee: str
+    amount_cents: int
+    currency: str
+    category: str
+    memo: str
+
+
+def _prepare_ledger_item(item: Mapping[str, object]) -> _PreparedLedgerEntry:
+    if not isinstance(item, Mapping):
+        raise TypeError("Each ledger entry must be a mapping")
+    for req_key in ("entry_date", "payee", "amount_cents", "currency"):
+        if req_key not in item:
+            raise ValueError(f"Missing required ledger entry key: {req_key}")
+
+    iso_date = _validate_iso_date(item["entry_date"], "entry_date")
+    payee = item["payee"]
+    if not isinstance(payee, str):
+        raise TypeError("payee must be a string")
+    amount_cents = _validate_amount_cents(item["amount_cents"])
+    raw_currency = item["currency"]
+    if not isinstance(raw_currency, str):
+        raise TypeError("currency must be a string")
+    norm_currency = raw_currency.strip().upper()
+    if not norm_currency:
+        raise ValueError("currency must be a non-empty string")
+
+    category = item.get("category", "uncategorized")
+    memo = item.get("memo", "")
+    external_ref = item.get("external_ref", "")
+    doc_id = item.get("doc_id", None)
+    if not isinstance(category, str):
+        raise TypeError("category must be a string")
+    if not isinstance(memo, str):
+        raise TypeError("memo must be a string")
+    if not isinstance(external_ref, str):
+        raise TypeError("external_ref must be a string")
+    if doc_id is not None and not _is_strict_int(doc_id):
+        raise TypeError("doc_id must be an int or None")
+    assert doc_id is None or isinstance(doc_id, int)
+
+    idem_key = _ledger_idempotency_key(iso_date, amount_cents, norm_currency, payee, external_ref)
+    return _PreparedLedgerEntry(
+        idempotency_key=idem_key,
+        doc_id=doc_id,
+        entry_date=iso_date,
+        payee=payee,
+        amount_cents=amount_cents,
+        currency=norm_currency,
+        category=category,
+        memo=memo,
+    )
 
 
 def _normalize_tags(tags: Sequence[str]) -> tuple[str, ...]:
@@ -443,6 +526,7 @@ class VaultStore:
         audit_head_mac: str,
         pinned_audit_seq: int,
         pinned_audit_head_mac: str,
+        check_same_thread: bool = True,
     ) -> None:
         self._vault_dir = vault_dir
         self._blobs_dir = vault_dir / _BLOBS_DIRNAME
@@ -456,6 +540,7 @@ class VaultStore:
         self._audit_head_mac = audit_head_mac
         self._pinned_audit_seq = pinned_audit_seq
         self._pinned_audit_head_mac = pinned_audit_head_mac
+        self._check_same_thread = check_same_thread
         self._closed = False
 
     @property
@@ -505,12 +590,16 @@ class VaultStore:
         vault_dir: Path,
         passphrase: str,
         kdf_params: KdfParams | None = None,
+        *,
+        check_same_thread: bool = True,
     ) -> VaultStore:
         """Initialize a new encrypted vault directory and return an open VaultStore."""
         target_dir = Path(vault_dir)
         target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(target_dir, 0o700)
         blobs_dir = target_dir / _BLOBS_DIRNAME
         blobs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(blobs_dir, 0o700)
 
         lock_fd = _acquire_lock(target_dir / _LOCK_FILENAME)
         conn: sqlite3.Connection | None = None
@@ -522,7 +611,7 @@ class VaultStore:
             manifest, keys = create_key_manifest(passphrase, kdf_params=kdf_params)
             _atomic_write_bytes(key_path, manifest.to_json().encode("utf-8"), mode=0o600)
 
-            conn = sqlite3.connect(":memory:")
+            conn = sqlite3.connect(":memory:", check_same_thread=check_same_thread)
             _configure_memory_conn(conn)
             conn.executescript(_SCHEMA_SQL)
             assert not conn.in_transaction
@@ -537,6 +626,7 @@ class VaultStore:
                 audit_head_mac=GENESIS_MAC,
                 pinned_audit_seq=0,
                 pinned_audit_head_mac=GENESIS_MAC,
+                check_same_thread=check_same_thread,
             )
             store._commit_snapshot(action="vault_init", payload={"version": SNAPSHOT_VERSION})
             return store
@@ -548,7 +638,13 @@ class VaultStore:
             raise
 
     @classmethod
-    def open_vault(cls, vault_dir: Path, passphrase: str) -> VaultStore:
+    def open_vault(
+        cls,
+        vault_dir: Path,
+        passphrase: str,
+        *,
+        check_same_thread: bool = True,
+    ) -> VaultStore:
         """Open an existing encrypted vault, verify snapshot and audit chain, and return store."""
         target_dir = Path(vault_dir)
         key_path = target_dir / _KEY_MANIFEST_FILENAME
@@ -580,7 +676,7 @@ class VaultStore:
                 expected_generation=latest_gen,
             )
 
-            conn = sqlite3.connect(":memory:")
+            conn = sqlite3.connect(":memory:", check_same_thread=check_same_thread)
             try:
                 conn.deserialize(db_bytes, name="main")
             except sqlite3.DatabaseError as exc:
@@ -604,6 +700,7 @@ class VaultStore:
                 audit_head_mac=audit_res.last_mac,
                 pinned_audit_seq=header.audit_seq,
                 pinned_audit_head_mac=header.audit_head_mac,
+                check_same_thread=check_same_thread,
             )
         except BaseException:
             if conn is not None:
@@ -613,9 +710,15 @@ class VaultStore:
             raise
 
     @classmethod
-    def open(cls, vault_dir: Path, passphrase: str) -> VaultStore:
+    def open(
+        cls,
+        vault_dir: Path,
+        passphrase: str,
+        *,
+        check_same_thread: bool = True,
+    ) -> VaultStore:
         """Alias for open_vault()."""
-        return cls.open_vault(vault_dir, passphrase)
+        return cls.open_vault(vault_dir, passphrase, check_same_thread=check_same_thread)
 
     def _blob_path(self, blob_id: str) -> Path:
         if not _HEX64_RE.fullmatch(blob_id):
@@ -653,33 +756,61 @@ class VaultStore:
             raise VaultIntegrityError(f"Blob SHA-256 mismatch for {blob_id}")
         return plaintext
 
+    def _reload_from_last_snapshot(self) -> None:
+        """Reload the in-memory SQLite DB from the last valid sealed snapshot on disk."""
+        snap_path = _snapshot_path(self._vault_dir, self._generation)
+        raw_snapshot = snap_path.read_bytes()
+        _, db_bytes = _unpack_snapshot(
+            self._keys.k_db,
+            raw_snapshot,
+            expected_generation=self._generation,
+        )
+        new_conn = sqlite3.connect(":memory:", check_same_thread=self._check_same_thread)
+        try:
+            new_conn.deserialize(db_bytes, name="main")
+            _configure_memory_conn(new_conn)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                new_conn.close()
+            raise
+        old_conn = self._conn
+        self._conn = new_conn
+        with contextlib.suppress(Exception):
+            old_conn.close()
+
     def _commit_snapshot(self, *, action: str, payload: Mapping[str, object]) -> None:
         """Execute steps 2-5 of the crash-safe atomic generational commit protocol."""
-        next_seq = self._audit_seq + 1
-        entry = append_audit_entry(
-            self._audit_path,
-            self._keys.k_audit,
-            seq=next_seq,
-            action=action,
-            payload_hash=hash_audit_payload(payload),
-            prev_mac=self._audit_head_mac,
-        )
-        self._audit_seq = entry.seq
-        self._audit_head_mac = entry.mac
-
-        assert not self._conn.in_transaction
-        db_bytes = self._conn.serialize(name="main")
-
         prev_gen = self._generation
-        next_gen = prev_gen + 1
-        packed = _pack_snapshot(
-            self._keys.k_db,
-            db_bytes,
-            generation=next_gen,
-            audit_seq=entry.seq,
-            audit_head_mac=entry.mac,
-        )
-        _atomic_write_bytes(_snapshot_path(self._vault_dir, next_gen), packed, mode=0o600)
+        try:
+            next_seq = self._audit_seq + 1
+            entry = append_audit_entry(
+                self._audit_path,
+                self._keys.k_audit,
+                seq=next_seq,
+                action=action,
+                payload_hash=hash_audit_payload(payload),
+                prev_mac=self._audit_head_mac,
+            )
+            self._audit_seq = entry.seq
+            self._audit_head_mac = entry.mac
+
+            assert not self._conn.in_transaction
+            db_bytes = self._conn.serialize(name="main")
+
+            next_gen = prev_gen + 1
+            packed = _pack_snapshot(
+                self._keys.k_db,
+                db_bytes,
+                generation=next_gen,
+                audit_seq=entry.seq,
+                audit_head_mac=entry.mac,
+            )
+            _atomic_write_bytes(_snapshot_path(self._vault_dir, next_gen), packed, mode=0o600)
+        except BaseException:
+            if self._generation > 0:
+                with contextlib.suppress(Exception):
+                    self._reload_from_last_snapshot()
+            raise
 
         self._generation = next_gen
         self._pinned_audit_seq = entry.seq
@@ -706,8 +837,8 @@ class VaultStore:
         self._ensure_open()
         if not isinstance(raw_bytes, bytes):
             raise TypeError("raw_bytes must be bytes")
-        if amount_cents is not None and not _is_strict_int(amount_cents):
-            raise TypeError("amount_cents must be an int or None (never float)")
+        if amount_cents is not None:
+            _validate_amount_cents(amount_cents)
         norm_currency: str | None = None
         if currency is not None:
             norm_currency = currency.strip().upper()
@@ -943,18 +1074,19 @@ class VaultStore:
     ) -> tuple[LedgerRecord, bool]:
         """Idempotently record a financial ledger entry in integer cents."""
         self._ensure_open()
-        if not _is_strict_int(amount_cents):
-            raise TypeError("amount_cents must be an int (never float)")
+        validated_cents = _validate_amount_cents(amount_cents)
         iso_date = _validate_iso_date(entry_date, "entry_date")
         norm_currency = currency.strip().upper()
         if not norm_currency:
             raise ValueError("currency must be a non-empty string")
 
-        key_material = (
-            f"{iso_date}|{amount_cents}|{norm_currency}|"
-            f"{payee.strip().lower()}|{external_ref.strip()}"
+        idempotency_key = _ledger_idempotency_key(
+            iso_date,
+            validated_cents,
+            norm_currency,
+            payee,
+            external_ref,
         )
-        idempotency_key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
 
         existing = self._conn.execute(
             """
@@ -982,7 +1114,7 @@ class VaultStore:
                     doc_id,
                     iso_date,
                     payee,
-                    amount_cents,
+                    validated_cents,
                     norm_currency,
                     category,
                     memo,
@@ -997,7 +1129,7 @@ class VaultStore:
             payload={
                 "entry_id": entry_id,
                 "idempotency_key": idempotency_key,
-                "amount_cents": amount_cents,
+                "amount_cents": validated_cents,
                 "currency": norm_currency,
             },
         )
@@ -1013,6 +1145,53 @@ class VaultStore:
         ).fetchone()
         assert row is not None
         return _row_to_ledger(row), True
+
+    def add_ledger_entries_batch(
+        self,
+        entries: Sequence[Mapping[str, object]],
+    ) -> tuple[int, int]:
+        """Idempotently insert a batch of ledger entries in one transaction and one snapshot."""
+        self._ensure_open()
+        prepared = [_prepare_ledger_item(item) for item in entries]
+        if not prepared:
+            return 0, 0
+
+        added_count = 0
+        skipped_count = 0
+        created_at = utc_now_iso()
+        with self._conn:
+            for item in prepared:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO ledger_entries (
+                        idempotency_key, doc_id, entry_date, payee,
+                        amount_cents, currency, category, memo, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(idempotency_key) DO NOTHING
+                    """,
+                    (
+                        item.idempotency_key,
+                        item.doc_id,
+                        item.entry_date,
+                        item.payee,
+                        item.amount_cents,
+                        item.currency,
+                        item.category,
+                        item.memo,
+                        created_at,
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    added_count += 1
+                else:
+                    skipped_count += 1
+
+        if added_count > 0:
+            self._commit_snapshot(
+                action="add_ledger_entries_batch",
+                payload={"added_count": added_count, "skipped_count": skipped_count},
+            )
+        return added_count, skipped_count
 
     def list_ledger(self, currency: str | None = None, limit: int = 200) -> list[LedgerRecord]:
         """List ledger entries ordered by entry date descending."""
@@ -1043,17 +1222,59 @@ class VaultStore:
         return [_row_to_ledger(row) for row in rows]
 
     def ledger_summary(self) -> dict[str, int]:
-        """Return exact integer-cent totals grouped by currency."""
+        """Return exact integer-cent totals grouped by currency using arbitrary-precision sums."""
         self._ensure_open()
         rows = self._conn.execute(
             """
-            SELECT currency, COALESCE(SUM(amount_cents), 0) AS total_cents
+            SELECT currency, amount_cents
             FROM ledger_entries
-            GROUP BY currency
             ORDER BY currency ASC
             """
         ).fetchall()
-        return {str(row["currency"]): int(row["total_cents"]) for row in rows}
+        totals: dict[str, int] = {}
+        for row in rows:
+            cur = str(row["currency"])
+            totals[cur] = totals.get(cur, 0) + int(row["amount_cents"])
+        return totals
+
+    def overview_stats(self, *, today: date | None = None) -> dict[str, object]:
+        """Return lightweight dashboard counts and totals without scanning extracted_text."""
+        self._ensure_open()
+        ref_today = today if today is not None else datetime.now(UTC).date()
+        doc_count_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM documents").fetchone()
+        document_count = int(doc_count_row["cnt"]) if doc_count_row is not None else 0
+
+        deadline_rows = self._conn.execute(
+            "SELECT due_date FROM deadlines WHERE status != 'done'"
+        ).fetchall()
+        open_deadlines = len(deadline_rows)
+        overdue_deadlines = 0
+        due_soon_deadlines = 0
+        for row in deadline_rows:
+            urgency = classify_deadline(date.fromisoformat(str(row["due_date"])), ref_today)
+            if urgency == "overdue":
+                overdue_deadlines += 1
+            elif urgency == "due_soon":
+                due_soon_deadlines += 1
+
+        tag_rows = self._conn.execute(
+            """
+            SELECT DISTINCT json_each.value AS tag
+            FROM documents, json_each(documents.tags_json)
+            ORDER BY tag ASC
+            """
+        ).fetchall()
+        tags = [str(row["tag"]) for row in tag_rows if str(row["tag"])]
+
+        return {
+            "document_count": document_count,
+            "open_deadlines": open_deadlines,
+            "overdue_deadlines": overdue_deadlines,
+            "due_soon_deadlines": due_soon_deadlines,
+            "ledger_totals": self.ledger_summary(),
+            "tags": tags,
+            "generation": self._generation,
+        }
 
     def list_deadlines(
         self,

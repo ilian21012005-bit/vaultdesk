@@ -15,8 +15,11 @@ from vaultdesk.web import (
     MAX_UPLOAD_BYTES,
     WebAuthState,
     create_app,
+    is_valid_host_header,
+    is_valid_origin_header,
     safe_ascii_attachment_filename,
 )
+from vaultdesk.web.server import MAX_REQUEST_BODY_BYTES
 
 TEST_PORT = 41234
 TEST_BASE_URL = f"http://127.0.0.1:{TEST_PORT}"
@@ -30,6 +33,7 @@ def web_ctx(tmp_path: Path):
         vault_dir,
         "correct-horse-battery-staple",
         kdf_params=KdfParams.fast_for_tests(),
+        check_same_thread=False,
     )
     app, auth_state = create_app(store, port=TEST_PORT, host="127.0.0.1")
     try:
@@ -71,12 +75,21 @@ def test_create_app_refuses_non_loopback_host(tmp_path: Path) -> None:
         tmp_path / "v",
         "passphrase-123",
         kdf_params=KdfParams.fast_for_tests(),
+        check_same_thread=False,
     )
     try:
         with pytest.raises(ValueError, match=r"127\.0\.0\.1"):
             create_app(store, port=8080, host="0.0.0.0")  # noqa: S104
         with pytest.raises(ValueError, match=r"127\.0\.0\.1"):
             create_app(store, port=8080, host="localhost")
+        for bad_port in (0, -1, 65536, True):
+            with pytest.raises(ValueError, match="port"):
+                create_app(store, port=bad_port, host="127.0.0.1")
+        # Boundary valid ports succeed
+        app_min, _ = create_app(store, port=1, host="127.0.0.1")
+        app_max, _ = create_app(store, port=65535, host="127.0.0.1")
+        assert app_min is not None
+        assert app_max is not None
     finally:
         store.close()
 
@@ -361,6 +374,116 @@ def test_upload_rejects_oversized_content_length(web_ctx) -> None:
         content=b"small",
     )
     assert r_big.status_code == 413
+    assert r_big.json() == {"error": "Payload too large"}
+    _assert_security_headers(r_big.headers)
+
+
+def test_middleware_rejects_chunked_oversized_body_without_content_length(web_ctx) -> None:
+    _, auth_state, client = web_ctx
+    headers = _authenticate(client, auth_state)
+
+    def _oversized_chunks():
+        chunk = b"x" * (1024 * 1024)
+        total = 0
+        while total <= MAX_REQUEST_BODY_BYTES:
+            total += len(chunk)
+            yield chunk
+
+    r_chunked = client.post(
+        "/api/documents/upload",
+        headers={**headers, "Content-Type": "multipart/form-data; boundary=abc"},
+        content=_oversized_chunks(),
+    )
+    assert r_chunked.status_code == 413
+    assert r_chunked.json() == {"error": "Payload too large"}
+    _assert_security_headers(r_chunked.headers)
+
+
+def test_unhandled_route_exception_returns_500_with_security_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = VaultStore.init_vault(
+        tmp_path / "vault_500",
+        "passphrase-500",
+        kdf_params=KdfParams.fast_for_tests(),
+        check_same_thread=False,
+    )
+    app, auth_state = create_app(store, port=TEST_PORT, host="127.0.0.1")
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("secret-internal-stacktrace-marker")
+
+    monkeypatch.setattr(store, "overview_stats", _boom)
+    try:
+        with TestClient(app, base_url=TEST_BASE_URL, raise_server_exceptions=False) as client:
+            _authenticate(client, auth_state)
+            resp = client.get("/api/overview")
+            assert resp.status_code == 500
+            assert resp.json() == {"error": "Internal server error"}
+            assert "secret-internal-stacktrace-marker" not in resp.text
+            assert "Traceback" not in resp.text
+            _assert_security_headers(resp.headers)
+    finally:
+        store.close()
+
+
+def test_overview_counts_overdue_and_future_deadlines_precisely(web_ctx) -> None:
+    store, auth_state, client = web_ctx
+    _authenticate(client, auth_state)
+
+    store.add_document(
+        raw_bytes=b"overdue invoice",
+        filename="overdue.txt",
+        mime_type="text/plain",
+        extracted_text="overdue invoice",
+        tags=["impots"],
+        deadlines=[
+            ("2020-01-15", "Facture en retard", "payment", "2020-01-15"),
+            ("2099-12-31", "Echeance future", "renewal", "2099-12-31"),
+        ],
+    )
+
+    resp = client.get("/api/overview")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["documents_count"] == 1
+    assert data["open_deadlines_count"] == 2
+    assert data["overdue_count"] == 1
+    assert data["due_soon_count"] == 0
+    assert data["tags"] == ["impots"]
+    _assert_security_headers(resp.headers)
+
+
+def test_security_helpers_direct_unit_boundaries() -> None:
+    allowed_hosts = frozenset({f"127.0.0.1:{TEST_PORT}"})
+    assert is_valid_host_header(None, allowed_hosts) is False
+    assert is_valid_host_header("", allowed_hosts) is False
+    assert is_valid_host_header("evil.com", allowed_hosts) is False
+    assert is_valid_host_header("127.0.0.1:9999", allowed_hosts) is False
+    assert is_valid_host_header(f" 127.0.0.1:{TEST_PORT} ", allowed_hosts) is True
+
+    allowed_origins = frozenset({TEST_BASE_URL})
+    assert is_valid_origin_header(None, allowed_origins) is False
+    assert is_valid_origin_header("", allowed_origins) is False
+    assert is_valid_origin_header("http://evil.com", allowed_origins) is False
+    assert is_valid_origin_header(TEST_BASE_URL, allowed_origins) is True
+
+    auth = WebAuthState()
+    assert auth.consume_launch_token(None) is False
+    assert auth.consume_launch_token("") is False
+    assert auth.consume_launch_token("wrong") is False
+    assert auth.consume_launch_token(auth.launch_token) is True
+    assert auth.consume_launch_token(auth.launch_token) is False
+
+    assert auth.verify_session_cookie(None) is False
+    assert auth.verify_session_cookie("") is False
+    assert auth.verify_session_cookie("wrong") is False
+    assert auth.verify_session_cookie(auth.session_token) is True
+
+    assert auth.verify_csrf_token(None) is False
+    assert auth.verify_csrf_token("") is False
+    assert auth.verify_csrf_token("wrong") is False
+    assert auth.verify_csrf_token(auth.csrf_token) is True
 
 
 def test_static_app_js_has_zero_innerhtml() -> None:
@@ -376,3 +499,16 @@ def test_safe_ascii_attachment_filename() -> None:
     assert safe_ascii_attachment_filename('facture "é"\r\n.pdf').isascii()
     assert '"' not in safe_ascii_attachment_filename('a"b.pdf')
     assert safe_ascii_attachment_filename("...") == "document.bin"
+    assert safe_ascii_attachment_filename("a..b.pdf") == "a_b.pdf"
+
+    # Exact max_len boundary and over-length truncation preserving extension
+    exact = "a" * 16 + ".pdf"
+    assert len(exact) == 20
+    assert safe_ascii_attachment_filename(exact, max_len=20) == exact
+    over = "a" * 17 + ".pdf"
+    truncated = safe_ascii_attachment_filename(over, max_len=20)
+    assert len(truncated) == 20
+    assert truncated.endswith(".pdf")
+    assert safe_ascii_attachment_filename("a" * 25, max_len=10) == "a" * 10
+    assert safe_ascii_attachment_filename("a." + "x" * 20, max_len=10) == ("a." + "x" * 20)[:10]
+    assert safe_ascii_attachment_filename("ab.123456789", max_len=10) == "ab.1234567"

@@ -11,6 +11,7 @@ from vaultdesk.store.audit import (
     verify_audit_log,
 )
 from vaultdesk.store.vault import (
+    MAX_ABS_AMOUNT_CENTS,
     SNAPSHOT_VERSION,
     DeadlineRecord,
     DocumentRecord,
@@ -24,6 +25,7 @@ from vaultdesk.store.vault import (
 
 __all__ = [
     "GENESIS_MAC",
+    "MAX_ABS_AMOUNT_CENTS",
     "SNAPSHOT_VERSION",
     "AuditCheckResult",
     "AuditEntry",

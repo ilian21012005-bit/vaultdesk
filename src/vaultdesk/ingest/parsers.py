@@ -223,10 +223,13 @@ def parse_csv_statement(
     reader = csv.reader(io.StringIO(text), delimiter=delimiter)
 
     header_row: list[str] | None = None
-    for row in reader:
-        if any(cell.strip() for cell in row):
-            header_row = row
-            break
+    try:
+        for row in reader:
+            if any(cell.strip() for cell in row):
+                header_row = row
+                break
+    except csv.Error as exc:
+        raise IngestError(f"Malformed CSV input: {exc}") from exc
 
     if header_row is None:
         raise IngestError("Empty CSV statement")
@@ -239,55 +242,60 @@ def parse_csv_statement(
     transactions: list[ParsedTransaction] = []
     text_lines: list[str] = []
 
-    for row_num, row in enumerate(reader, start=2):
-        if not any(cell.strip() for cell in row):
-            continue
-
-        raw_date = _cell(row, col_map.get("date"))
-        entry_date = _parse_date_iso(raw_date)
-        if entry_date is None:
-            if warnings is not None:
-                warnings.append(f"CSV row {row_num}: skipped invalid date {raw_date!r}")
-            continue
-
-        raw_currency = _cell(row, col_map.get("currency")).upper()
-        explicit_currency: str | None = None
-        if raw_currency:
-            try:
-                Money(cents=0, currency=raw_currency)
-                explicit_currency = raw_currency
-            except TypeError, ValueError:
-                if warnings is not None:
-                    warnings.append(f"CSV row {row_num}: skipped invalid currency {raw_currency!r}")
+    try:
+        for row_num, row in enumerate(reader, start=2):
+            if not any(cell.strip() for cell in row):
                 continue
 
-        try:
-            money = _parse_csv_row_amount(
-                row,
-                col_map,
-                explicit_currency=explicit_currency,
-                default_currency=default_currency,
+            raw_date = _cell(row, col_map.get("date"))
+            entry_date = _parse_date_iso(raw_date)
+            if entry_date is None:
+                if warnings is not None:
+                    warnings.append(f"CSV row {row_num}: skipped invalid date {raw_date!r}")
+                continue
+
+            raw_currency = _cell(row, col_map.get("currency")).upper()
+            explicit_currency: str | None = None
+            if raw_currency:
+                try:
+                    Money(cents=0, currency=raw_currency)
+                    explicit_currency = raw_currency
+                except TypeError, ValueError:
+                    if warnings is not None:
+                        warnings.append(
+                            f"CSV row {row_num}: skipped invalid currency {raw_currency!r}"
+                        )
+                    continue
+
+            try:
+                money = _parse_csv_row_amount(
+                    row,
+                    col_map,
+                    explicit_currency=explicit_currency,
+                    default_currency=default_currency,
+                )
+            except (TypeError, ValueError) as exc:
+                if warnings is not None:
+                    warnings.append(f"CSV row {row_num}: skipped invalid amount ({exc})")
+                continue
+
+            payee = _cell(row, col_map.get("payee"))
+            memo = _cell(row, col_map.get("memo"))
+            external_ref = _cell(row, col_map.get("ref"))
+
+            tx = ParsedTransaction(
+                entry_date=entry_date,
+                payee=payee,
+                amount_cents=money.cents,
+                currency=money.currency,
+                memo=memo,
+                external_ref=external_ref,
             )
-        except (TypeError, ValueError) as exc:
-            if warnings is not None:
-                warnings.append(f"CSV row {row_num}: skipped invalid amount ({exc})")
-            continue
-
-        payee = _cell(row, col_map.get("payee"))
-        memo = _cell(row, col_map.get("memo"))
-        external_ref = _cell(row, col_map.get("ref"))
-
-        tx = ParsedTransaction(
-            entry_date=entry_date,
-            payee=payee,
-            amount_cents=money.cents,
-            currency=money.currency,
-            memo=memo,
-            external_ref=external_ref,
-        )
-        transactions.append(tx)
-        parts = [entry_date, payee, money.format_display(), memo, external_ref]
-        text_lines.append(" | ".join(part for part in parts if part))
+            transactions.append(tx)
+            parts = [entry_date, payee, money.format_display(), memo, external_ref]
+            text_lines.append(" | ".join(part for part in parts if part))
+    except csv.Error as exc:
+        raise IngestError(f"Malformed CSV input: {exc}") from exc
 
     return "\n".join(text_lines), transactions
 
