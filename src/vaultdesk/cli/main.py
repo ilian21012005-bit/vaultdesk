@@ -24,7 +24,7 @@ from vaultdesk.store import DuplicateDocumentError, VaultError, VaultIntegrityEr
 DEFAULT_VAULT_DIR = Path.home() / ".local" / "share" / "vaultdesk"
 DEFAULT_PASSPHRASE_ENV = "VAULTDESK_PASSPHRASE"  # noqa: S105
 NEW_PASSPHRASE_ENV = "VAULTDESK_NEW_PASSPHRASE"  # noqa: S105
-DEFAULT_SERVE_PORT = 8765
+DEFAULT_SERVE_PORT = 0
 DEFAULT_MAX_INGEST_BYTES = 25 * 1024 * 1024
 
 
@@ -353,7 +353,7 @@ def _add_maintenance_subparsers(
         "--port",
         type=int,
         default=DEFAULT_SERVE_PORT,
-        help=f"Localhost port to bind (default: {DEFAULT_SERVE_PORT})",
+        help="Localhost port to bind (default: 0 = automatic free ephemeral port)",
     )
     serve_p.add_argument(
         "--open",
