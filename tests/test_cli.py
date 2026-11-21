@@ -1,0 +1,573 @@
+"""End-to-end offline tests for VaultDesk Fast CLI (F06)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import shutil
+import subprocess
+import sys
+import time
+import types
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from vaultdesk.cli import main
+from vaultdesk.store import VaultStore
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures" / "hostile"
+TEST_PASSPHRASE = "correct-horse-battery-staple-cli-test"
+
+
+@pytest.fixture()
+def vault_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Create an isolated vault directory path with passphrase in env."""
+    vault_dir = tmp_path / "vault"
+    monkeypatch.setenv("VAULTDESK_PASSPHRASE", TEST_PASSPHRASE)
+    monkeypatch.delenv("VAULTDESK_DIR", raising=False)
+    monkeypatch.delenv("VAULTDESK_NEW_PASSPHRASE", raising=False)
+    return vault_dir
+
+
+def _run_json(
+    argv: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[int, dict[str, Any]]:
+    rc = main(argv)
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert isinstance(data, dict)
+    return rc, data
+
+
+def test_passphrase_cli_flag_is_rejected(
+    vault_env: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc1 = main(["--vault", str(vault_env), "--passphrase", "secret", "init", "--fast-kdf"])
+    err1 = capsys.readouterr().err
+    assert rc1 == 2
+    assert "error:" in err1
+
+    rc2 = main(["--vault", str(vault_env), "init", "--fast-kdf", "--passphrase", "secret"])
+    err2 = capsys.readouterr().err
+    assert rc2 == 2
+    assert "unrecognized arguments: --passphrase" in err2
+
+
+def test_init_and_duplicate_init(
+    vault_env: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc, payload = _run_json(["--vault", str(vault_env), "--json", "init", "--fast-kdf"], capsys)
+    assert rc == 0
+    assert payload["ok"] is True
+    assert payload["generation"] == 1
+    assert (vault_env / "vault.key.json").is_file()
+
+    # Re-initializing an existing vault returns exit code 1
+    rc2, payload2 = _run_json(["--vault", str(vault_env), "--json", "init", "--fast-kdf"], capsys)
+    assert rc2 == 1
+    assert payload2["ok"] is False
+    assert "already initialized" in str(payload2["error"]).lower()
+
+
+def test_init_via_passphrase_stdin_and_vaultdesk_dir_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault_dir = tmp_path / "env_vault"
+    monkeypatch.delenv("VAULTDESK_PASSPHRASE", raising=False)
+    monkeypatch.setenv("VAULTDESK_DIR", str(vault_dir))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("stdin-secret-passphrase\n"))
+
+    rc = main(["--passphrase-stdin", "init", "--fast-kdf"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Initialized vault" in captured.out
+    assert (vault_dir / "vault.key.json").is_file()
+
+
+def test_missing_passphrase_noninteractive_fails_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("VAULTDESK_PASSPHRASE", raising=False)
+    fake_stdin = io.StringIO("")
+    monkeypatch.setattr(sys, "stdin", fake_stdin)
+
+    rc, payload = _run_json(
+        ["--vault", str(tmp_path / "v"), "--json", "init", "--fast-kdf"],
+        capsys,
+    )
+    assert rc == 1
+    assert payload["ok"] is False
+    assert "passphrase" in str(payload["error"]).lower()
+
+
+def test_ingest_pdf_csv_markdown_and_duplicate_rejection(
+    vault_env: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--vault", str(vault_env), "init", "--fast-kdf"]) == 0
+    capsys.readouterr()
+
+    # 1. Real PDF fixture (sandboxed pdftotext)
+    pdf_path = FIXTURES_DIR / "valid_invoice.pdf"
+    rc, pdf_res = _run_json(
+        [
+            "--vault",
+            str(vault_env),
+            "--json",
+            "ingest",
+            str(pdf_path),
+            "--tag",
+            "invoice",
+            "--tag",
+            "2026",
+            "--currency",
+            "EUR",
+        ],
+        capsys,
+    )
+    assert rc == 0
+    assert pdf_res["ok"] is True
+    assert pdf_res["safe_filename"] == "valid_invoice.pdf"
+    assert pdf_res["mime_type"] == "application/pdf"
+    assert pdf_res["tags"] == ["invoice", "2026"]
+    assert isinstance(pdf_res["doc_id"], int)
+
+    # Duplicate PDF rejected with non-zero exit code & clear message
+    rc_dup, dup_res = _run_json(
+        ["--vault", str(vault_env), "--json", "ingest", str(pdf_path)],
+        capsys,
+    )
+    assert rc_dup == 1
+    assert dup_res["ok"] is False
+    assert "duplicate" in str(dup_res["error"]).lower()
+
+    # 2. CSV fixture with formula injection rows (valid rows imported, bad rows warned)
+    csv_path = FIXTURES_DIR / "formula_injection.csv"
+    rc_csv, csv_res = _run_json(
+        ["--vault", str(vault_env), "--json", "ingest", str(csv_path), "--tag", "bank"],
+        capsys,
+    )
+    assert rc_csv == 0
+    assert csv_res["ok"] is True
+    assert csv_res["mime_type"] == "text/csv"
+    assert int(str(csv_res["transactions_added"])) >= 3
+    assert isinstance(csv_res["warnings"], list)
+    assert len(csv_res["warnings"]) > 0
+
+    # 3. Markdown fixture with XSS payload & deadline
+    md_path = FIXTURES_DIR / "xss_note.md"
+    rc_md, md_res = _run_json(
+        ["--vault", str(vault_env), "--json", "ingest", str(md_path), "--tag", "notes"],
+        capsys,
+    )
+    assert rc_md == 0
+    assert md_res["ok"] is True
+    assert md_res["mime_type"] == "text/markdown"
+    assert md_res["invoice_total_cents"] == 42000
+    assert md_res["invoice_currency"] == "EUR"
+    assert md_res["deadlines_count"] == 1
+
+    # 4. Missing file fails cleanly
+    rc_missing = main(["--vault", str(vault_env), "ingest", str(vault_env / "nope.pdf")])
+    captured = capsys.readouterr()
+    assert rc_missing == 1
+    assert "File not found" in captured.err
+
+
+def test_search_normal_and_hostile_fts5_queries(
+    vault_env: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--vault", str(vault_env), "init", "--fast-kdf"]) == 0
+    assert (
+        main(
+            [
+                "--vault",
+                str(vault_env),
+                "ingest",
+                str(FIXTURES_DIR / "xss_note.md"),
+                "--tag",
+                "rappel",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Normal search with tag filter
+    rc, res = _run_json(
+        [
+            "--vault",
+            str(vault_env),
+            "--json",
+            "search",
+            "rappel",
+            "--tag",
+            "rappel",
+            "--limit",
+            "5",
+        ],
+        capsys,
+    )
+    assert rc == 0
+    assert res["ok"] is True
+    assert res["count"] == 1
+    results = res["results"]
+    assert isinstance(results, list)
+    assert results[0]["filename"] == "xss_note.md"
+
+    # Hostile FTS5 syntax injection attempts never crash
+    for hostile in (
+        'NEAR(a b) OR "unclosed',
+        "filename:secret* NOT ^drop",
+        '"" () * : - +',
+    ):
+        rc_h, res_h = _run_json(
+            ["--vault", str(vault_env), "--json", "search", hostile],
+            capsys,
+        )
+        assert rc_h == 0
+        assert res_h["ok"] is True
+
+    # Invalid --limit returns exit code 2
+    rc_bad = main(["--vault", str(vault_env), "search", "rappel", "--limit", "0"])
+    capsys.readouterr()
+    assert rc_bad == 2
+
+
+def test_due_and_notify_send_safety(
+    vault_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--vault", str(vault_env), "init", "--fast-kdf"]) == 0
+    capsys.readouterr()
+
+    today = datetime.now(UTC).date()
+    overdue_date = (today - timedelta(days=3)).isoformat()
+    due_soon_date = (today + timedelta(days=2)).isoformat()
+    upcoming_date = (today + timedelta(days=45)).isoformat()
+    done_overdue_date = (today - timedelta(days=5)).isoformat()
+
+    with VaultStore.open_vault(vault_env, TEST_PASSPHRASE) as store:
+        store.add_document(
+            b"deadline doc",
+            "deadlines.txt",
+            "text/plain",
+            "deadline doc",
+            deadlines=[
+                (overdue_date, "-u critical $(whoami); rm -rf /", "payment", "overdue excerpt"),
+                (due_soon_date, "Insurance renewal", "renewal", "due soon excerpt"),
+                (upcoming_date, "Annual check", "deadline", "upcoming excerpt"),
+                (done_overdue_date, "Already paid bill", "payment", "done excerpt"),
+            ],
+        )
+        all_dl = store.list_deadlines(include_done=True)
+        done_item = next(d for d in all_dl if d.label == "Already paid bill")
+        assert store.mark_deadline_done(done_item.id)
+
+    # Without --all, done deadline is excluded
+    rc, res = _run_json(["--vault", str(vault_env), "--json", "due"], capsys)
+    assert rc == 0
+    assert res["count"] == 3
+
+    # With --all, done deadline is included
+    rc_all, res_all = _run_json(["--vault", str(vault_env), "--json", "due", "--all"], capsys)
+    assert rc_all == 0
+    assert res_all["count"] == 4
+
+    # With --notify, only overdue and due_soon open deadlines invoke notify-send with `--`
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/notify-send")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    rc_n, res_n = _run_json(["--vault", str(vault_env), "--json", "due", "--notify"], capsys)
+    assert rc_n == 0
+    assert res_n["notified"] == 2
+    assert res_n["warnings"] == []
+    assert len(calls) == 2
+
+    for cmd, kwargs in calls:
+        assert cmd[0] == "/usr/bin/notify-send"
+        assert cmd[1] == "--"
+        assert len(cmd) == 4
+        assert kwargs.get("shell") is False
+        assert kwargs.get("check") is False
+
+    # Verify hostile payload stayed as plain positional arg after `--`
+    assert any("$(whoami); rm -rf /" in cmd[3] for cmd, _ in calls)
+
+    # Missing notify-send degrades gracefully with warning
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    rc_missing, res_missing = _run_json(
+        ["--vault", str(vault_env), "--json", "due", "--notify"],
+        capsys,
+    )
+    assert rc_missing == 0
+    assert res_missing["notified"] == 0
+    assert len(res_missing["warnings"]) == 1
+
+
+def test_ledger_add_list_and_export_csv_formula_neutralization(
+    vault_env: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--vault", str(vault_env), "init", "--fast-kdf"]) == 0
+    capsys.readouterr()
+
+    # Add EUR entry with French decimal format
+    rc1, add1 = _run_json(
+        [
+            "--vault",
+            str(vault_env),
+            "--json",
+            "ledger",
+            "add",
+            "--date",
+            "2026-05-10",
+            "--payee",
+            "=CMD|' /C calc'!A0",
+            "--amount",
+            "-42,50",
+            "--currency",
+            "EUR",
+            "--category",
+            "hosting",
+            "--memo",
+            "+SUM(A1:A5)",
+            "--ref",
+            "INV-1",
+        ],
+        capsys,
+    )
+    assert rc1 == 0
+    assert add1["created"] is True
+    assert add1["entry"]["amount_cents"] == -4250
+
+    # Add second EUR entry and a USD entry
+    rc2, add2 = _run_json(
+        [
+            "--vault",
+            str(vault_env),
+            "--json",
+            "ledger",
+            "add",
+            "--date",
+            "2026-05-11",
+            "--payee",
+            "Client Alpha",
+            "--amount",
+            "100.00",
+            "--currency",
+            "EUR",
+        ],
+        capsys,
+    )
+    assert rc2 == 0
+    assert add2["created"] is True
+
+    rc3, add3 = _run_json(
+        [
+            "--vault",
+            str(vault_env),
+            "--json",
+            "ledger",
+            "add",
+            "--date",
+            "2026-05-12",
+            "--payee",
+            "US Vendor",
+            "--amount",
+            "$19.99",
+        ],
+        capsys,
+    )
+    assert rc3 == 0
+    assert add3["entry"]["amount_cents"] == 1999
+    assert add3["entry"]["currency"] == "USD"
+
+    # List ledger with totals
+    rc_list, ledger_res = _run_json(["--vault", str(vault_env), "--json", "ledger"], capsys)
+    assert rc_list == 0
+    assert ledger_res["count"] == 3
+    totals = ledger_res["totals"]
+    assert totals["EUR"]["cents"] == 5750
+    assert totals["EUR"]["formatted"] == "57.50 EUR"
+    assert totals["USD"]["cents"] == 1999
+    assert totals["USD"]["formatted"] == "19.99 USD"
+
+    # Filter by currency
+    rc_eur, eur_res = _run_json(
+        ["--vault", str(vault_env), "--json", "ledger", "--currency", "EUR"],
+        capsys,
+    )
+    assert rc_eur == 0
+    assert eur_res["count"] == 2
+    assert set(eur_res["totals"].keys()) == {"EUR"}
+
+    # Export CSV to stdout
+    rc_exp = main(["--vault", str(vault_env), "export", "--format", "csv"])
+    captured = capsys.readouterr()
+    assert rc_exp == 0
+    rows = list(csv.DictReader(io.StringIO(captured.out)))
+    assert len(rows) == 3
+    hostile_row = next(r for r in rows if "CMD" in r["payee"])
+    assert hostile_row["payee"].startswith("'=CMD")
+    assert hostile_row["memo"].startswith("'+SUM")
+
+    # Export CSV atomically to file
+    out_csv = tmp_path / "export" / "ledger.csv"
+    rc_file, file_res = _run_json(
+        [
+            "--vault",
+            str(vault_env),
+            "--json",
+            "export",
+            "--format",
+            "csv",
+            "--output",
+            str(out_csv),
+        ],
+        capsys,
+    )
+    assert rc_file == 0
+    assert file_res["ok"] is True
+    assert out_csv.is_file()
+    assert "'=CMD" in out_csv.read_text(encoding="utf-8")
+
+
+def test_verify_clean_and_tampered_blob(
+    vault_env: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--vault", str(vault_env), "init", "--fast-kdf"]) == 0
+    assert main(["--vault", str(vault_env), "ingest", str(FIXTURES_DIR / "xss_note.md")]) == 0
+    capsys.readouterr()
+
+    # Clean verify
+    rc_ok, report = _run_json(["--vault", str(vault_env), "--json", "verify"], capsys)
+    assert rc_ok == 0
+    assert report["ok"] is True
+    assert report["documents_checked"] == 1
+    assert report["blobs_checked"] == 1
+    assert report["uncommitted_tail"] == 0
+    assert report["errors"] == []
+
+    # Tamper with encrypted blob on disk -> verify MUST return exit code 1
+    blobs = list((vault_env / "blobs").glob("*.blob"))
+    assert len(blobs) == 1
+    blob_bytes = bytearray(blobs[0].read_bytes())
+    blob_bytes[-1] ^= 0xFF
+    blobs[0].write_bytes(bytes(blob_bytes))
+
+    rc_fail, fail_report = _run_json(["--vault", str(vault_env), "--json", "verify"], capsys)
+    assert rc_fail == 1
+    assert fail_report["ok"] is False
+    assert isinstance(fail_report["errors"], list)
+    assert len(fail_report["errors"]) == 1
+
+
+def test_rotate_passphrase(
+    vault_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--vault", str(vault_env), "init", "--fast-kdf"]) == 0
+    capsys.readouterr()
+
+    new_pass = "rotated-super-secret-passphrase-2026"
+    monkeypatch.setenv("VAULTDESK_NEW_PASSPHRASE", new_pass)
+
+    rc, res = _run_json(
+        ["--vault", str(vault_env), "--json", "rotate-passphrase", "--fast-kdf"],
+        capsys,
+    )
+    assert rc == 0
+    assert res["ok"] is True
+
+    # Old passphrase now fails
+    rc_old, err_old = _run_json(["--vault", str(vault_env), "--json", "verify"], capsys)
+    assert rc_old == 1
+    assert err_old["ok"] is False
+
+    # New passphrase succeeds
+    monkeypatch.setenv("VAULTDESK_PASSPHRASE", new_pass)
+    rc_new, ok_new = _run_json(["--vault", str(vault_env), "--json", "verify"], capsys)
+    assert rc_new == 0
+    assert ok_new["ok"] is True
+
+
+def test_serve_lazy_import_and_invocation(
+    vault_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Verify real vaultdesk.web.server is lazily imported and invoked with exact kwargs
+    class _FakeServerModule(types.ModuleType):
+        run_server: MagicMock
+
+    mock_run_server = MagicMock()
+    fake_module = _FakeServerModule("vaultdesk.web.server")
+    fake_module.run_server = mock_run_server
+    monkeypatch.setitem(sys.modules, "vaultdesk.web.server", fake_module)
+
+    rc = main(["--vault", str(vault_env), "serve", "--port", "9123", "--open"])
+    assert rc == 0
+    mock_run_server.assert_called_once_with(
+        vault_env,
+        TEST_PASSPHRASE,
+        host="127.0.0.1",
+        port=9123,
+        open_browser=True,
+    )
+
+
+def test_cli_help_startup_time_and_no_web_import() -> None:
+    start = time.perf_counter()
+    proc = subprocess.run(
+        [sys.executable, "-m", "vaultdesk.cli.main", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed = time.perf_counter() - start
+    assert proc.returncode == 0
+    assert "vaultdesk" in proc.stdout.lower()
+    # Generous CI/laptop threshold while ensuring no heavy web stack is loaded
+    assert elapsed < 1.5
+
+    # Verify vaultdesk.web.server is not imported on --help
+    check_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from vaultdesk.cli.main import main; "
+                "assert main(['--help']) == 0; "
+                "assert 'vaultdesk.web.server' not in sys.modules; "
+                "assert 'starlette' not in sys.modules; "
+                "assert 'uvicorn' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check_proc.returncode == 0, check_proc.stderr
