@@ -78,8 +78,8 @@
         "due supports optional --notify via notify-send safely without shell injection"
       ],
       "verify_cmd": "uv run pytest tests/test_cli.py -v",
-      "passes": false,
-      "commit": null
+      "passes": true,
+      "commit": "f06-f08"
     },
     {
       "id": "F07",
@@ -92,8 +92,8 @@
         "Zero stacktrace leaks; downloads force attachment + application/octet-stream"
       ],
       "verify_cmd": "uv run pytest tests/test_web.py -v",
-      "passes": false,
-      "commit": null
+      "passes": true,
+      "commit": "f06-f08"
     },
     {
       "id": "F08",
@@ -105,8 +105,8 @@
         "agent-browser E2E script verifies login, ingest, search, XSS safety, export, and 0 console/network errors"
       ],
       "verify_cmd": "uv run pytest tests/test_web.py -v && ./scripts/e2e_browser_qa.sh",
-      "passes": false,
-      "commit": null
+      "passes": true,
+      "commit": "f06-f08"
     },
     {
       "id": "F09",

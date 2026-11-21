@@ -1,0 +1,378 @@
+"""Comprehensive security and API tests for VaultDesk's hardened local web server."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+
+import pytest
+from starlette.testclient import TestClient
+
+from vaultdesk.crypto import KdfParams
+from vaultdesk.store import VaultStore
+from vaultdesk.web import (
+    CSP_HEADER,
+    MAX_UPLOAD_BYTES,
+    WebAuthState,
+    create_app,
+    safe_ascii_attachment_filename,
+)
+
+TEST_PORT = 41234
+TEST_BASE_URL = f"http://127.0.0.1:{TEST_PORT}"
+
+
+@pytest.fixture
+def web_ctx(tmp_path: Path):
+    """Create an initialized fast test vault, Starlette app, auth state, and TestClient."""
+    vault_dir = tmp_path / "vault"
+    store = VaultStore.init_vault(
+        vault_dir,
+        "correct-horse-battery-staple",
+        kdf_params=KdfParams.fast_for_tests(),
+    )
+    app, auth_state = create_app(store, port=TEST_PORT, host="127.0.0.1")
+    try:
+        with TestClient(app, base_url=TEST_BASE_URL) as client:
+            yield store, auth_state, client
+    finally:
+        store.close()
+
+
+def _authenticate(client: TestClient, auth_state: WebAuthState) -> dict[str, str]:
+    """Complete one-time launch auth and return valid mutating headers (Origin + CSRF)."""
+    resp = client.get(
+        f"/auth/launch?token={auth_state.launch_token}",
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/"
+    set_cookie = resp.headers.get("set-cookie", "")
+    assert f"{auth_state.cookie_name}=" in set_cookie
+    assert "HttpOnly" in set_cookie
+    assert "samesite=strict" in set_cookie.lower()
+    return {
+        "Origin": TEST_BASE_URL,
+        "X-CSRF-Token": auth_state.csrf_token,
+    }
+
+
+def _assert_security_headers(headers: Mapping[str, str]) -> None:
+    lower = {k.lower(): v for k, v in headers.items()}
+    assert lower["content-security-policy"] == CSP_HEADER
+    assert lower["x-content-type-options"] == "nosniff"
+    assert lower["x-frame-options"] == "DENY"
+    assert lower["referrer-policy"] == "no-referrer"
+    assert lower["cache-control"] == "no-store"
+
+
+def test_create_app_refuses_non_loopback_host(tmp_path: Path) -> None:
+    store = VaultStore.init_vault(
+        tmp_path / "v",
+        "passphrase-123",
+        kdf_params=KdfParams.fast_for_tests(),
+    )
+    try:
+        with pytest.raises(ValueError, match=r"127\.0\.0\.1"):
+            create_app(store, port=8080, host="0.0.0.0")  # noqa: S104
+        with pytest.raises(ValueError, match=r"127\.0\.0\.1"):
+            create_app(store, port=8080, host="localhost")
+    finally:
+        store.close()
+
+
+def test_launch_token_one_time_and_unauthenticated_rejection(web_ctx) -> None:
+    _, auth_state, client = web_ctx
+
+    # Unauthenticated API & root rejected
+    r_api = client.get("/api/overview")
+    assert r_api.status_code == 401
+    _assert_security_headers(r_api.headers)
+
+    r_root = client.get("/")
+    assert r_root.status_code == 401
+    assert "verrouillé" in r_root.text
+    _assert_security_headers(r_root.headers)
+
+    # Wrong launch token rejected
+    r_bad = client.get("/auth/launch?token=wrong-token", follow_redirects=False)
+    assert r_bad.status_code == 403
+    assert auth_state.launch_used is False
+
+    # Valid launch token succeeds once
+    _authenticate(client, auth_state)
+    assert auth_state.launch_used is True
+
+    # Replay of same launch token MUST fail with 403
+    r_replay = client.get(
+        f"/auth/launch?token={auth_state.launch_token}",
+        follow_redirects=False,
+    )
+    assert r_replay.status_code == 403
+
+    # Authenticated index and overview succeed with strict security headers
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert f'<meta name="csrf-token" content="{auth_state.csrf_token}">' in r_index.text
+    assert "<script>" not in r_index.text
+    _assert_security_headers(r_index.headers)
+
+    r_overview = client.get("/api/overview")
+    assert r_overview.status_code == 200
+    assert r_overview.json()["documents_count"] == 0
+    _assert_security_headers(r_overview.headers)
+
+    # Static assets also carry security headers
+    r_css = client.get("/static/styles.css")
+    assert r_css.status_code == 200
+    _assert_security_headers(r_css.headers)
+
+
+def test_host_origin_and_csrf_hardening(web_ctx) -> None:
+    _, auth_state, client = web_ctx
+    headers = _authenticate(client, auth_state)
+
+    # DNS rebinding / bad Host header blocked with 403
+    for bad_host in ("evil.com", "127.0.0.1:9999", f"localhost:{TEST_PORT}"):
+        r_host = client.get("/api/overview", headers={"Host": bad_host})
+        assert r_host.status_code == 403
+        assert r_host.json()["error"] == "Invalid Host header"
+        _assert_security_headers(r_host.headers)
+
+    # Missing Origin on POST blocked with 403
+    r_no_origin = client.post(
+        "/api/verify",
+        headers={"X-CSRF-Token": auth_state.csrf_token},
+    )
+    assert r_no_origin.status_code == 403
+    assert r_no_origin.json()["error"] == "Invalid Origin header"
+
+    # Cross-port localhost Origin blocked with 403
+    for bad_origin in (
+        "http://127.0.0.1:9999",
+        "http://evil.com",
+        f"https://127.0.0.1:{TEST_PORT}",
+    ):
+        r_bad_origin = client.post(
+            "/api/verify",
+            headers={"Origin": bad_origin, "X-CSRF-Token": auth_state.csrf_token},
+        )
+        assert r_bad_origin.status_code == 403
+        assert r_bad_origin.json()["error"] == "Invalid Origin header"
+
+    # Missing or wrong CSRF token blocked with 403
+    r_no_csrf = client.post("/api/verify", headers={"Origin": TEST_BASE_URL})
+    assert r_no_csrf.status_code == 403
+    assert r_no_csrf.json()["error"] == "Invalid CSRF token"
+
+    r_bad_csrf = client.post(
+        "/api/verify",
+        headers={"Origin": TEST_BASE_URL, "X-CSRF-Token": "forged-token"},
+    )
+    assert r_bad_csrf.status_code == 403
+    assert r_bad_csrf.json()["error"] == "Invalid CSRF token"
+
+    # Valid Origin + CSRF succeeds
+    r_ok = client.post("/api/verify", headers=headers)
+    assert r_ok.status_code == 200
+    assert r_ok.json()["ok"] is True
+
+
+def test_document_upload_search_preview_download_deadline_delete(web_ctx) -> None:
+    _, auth_state, client = web_ctx
+    headers = _authenticate(client, auth_state)
+
+    md_content = (
+        b"# Facture EDF 2026\n"
+        b"Total TTC: 142,50 EUR\n"
+        b"A payer avant le 2026-12-15\n"
+        b"Payload: <script>alert(1)</script>\n"
+    )
+    r_up = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("facture édf 2026.md", md_content, "text/markdown")},
+        data={"tags": "energie, facture"},
+    )
+    assert r_up.status_code == 201
+    body = r_up.json()
+    doc_id = body["document"]["id"]
+    assert body["document"]["amount_cents"] == 14250
+    assert body["document"]["currency"] == "EUR"
+    assert body["deadlines_extracted"] == 1
+    assert set(body["document"]["tags"]) == {"energie", "facture"}
+
+    # Duplicate SHA-256 -> 409
+    r_dup = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("facture-dup.md", md_content, "text/markdown")},
+    )
+    assert r_dup.status_code == 409
+
+    # Unsupported file format -> 422
+    r_bad_fmt = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("archive.zip", b"PK\x03\x04fake", "application/zip")},
+    )
+    assert r_bad_fmt.status_code == 422
+
+    # FTS5 search (normal + hostile operators)
+    r_search = client.get("/api/documents", params={"q": "Facture EDF", "tag": "energie"})
+    assert r_search.status_code == 200
+    assert len(r_search.json()["documents"]) == 1
+    assert r_search.json()["documents"][0]["id"] == doc_id
+
+    r_hostile = client.get("/api/documents", params={"q": 'NEAR/5 "EDF" OR NOT * ()'})
+    assert r_hostile.status_code == 200
+
+    # Preview returns extracted text + linked deadlines
+    r_detail = client.get(f"/api/documents/{doc_id}")
+    assert r_detail.status_code == 200
+    detail = r_detail.json()
+    assert "<script>alert(1)</script>" in detail["extracted_text"]
+    assert len(detail["deadlines"]) == 1
+    deadline_id = detail["deadlines"][0]["id"]
+
+    # Download returns raw bytes with octet-stream and safe ASCII attachment header
+    r_dl = client.get(f"/api/documents/{doc_id}/download")
+    assert r_dl.status_code == 200
+    assert r_dl.content == md_content
+    assert r_dl.headers["content-type"] == "application/octet-stream"
+    disp = r_dl.headers["content-disposition"]
+    assert disp.startswith('attachment; filename="')
+    assert disp.isascii()
+
+    # Mark deadline done
+    r_dl_list = client.get("/api/deadlines")
+    assert r_dl_list.status_code == 200
+    assert len(r_dl_list.json()["deadlines"]) == 1
+
+    r_done = client.post(f"/api/deadlines/{deadline_id}/done", headers=headers)
+    assert r_done.status_code == 200
+    assert r_done.json()["status"] == "done"
+
+    assert len(client.get("/api/deadlines").json()["deadlines"]) == 0
+    assert len(client.get("/api/deadlines?include_done=1").json()["deadlines"]) == 1
+
+    # Missing deadline -> 404
+    assert client.post("/api/deadlines/999999/done", headers=headers).status_code == 404
+
+    # Delete document (missing Origin blocked, valid succeeds, second call 404)
+    r_del_no_origin = client.delete(
+        f"/api/documents/{doc_id}",
+        headers={"X-CSRF-Token": auth_state.csrf_token},
+    )
+    assert r_del_no_origin.status_code == 403
+
+    r_del = client.delete(f"/api/documents/{doc_id}", headers=headers)
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] is True
+
+    r_del_again = client.delete(f"/api/documents/{doc_id}", headers=headers)
+    assert r_del_again.status_code == 404
+
+
+def test_csv_upload_ledger_validation_and_formula_neutralized_export(web_ctx) -> None:
+    _, auth_state, client = web_ctx
+    headers = _authenticate(client, auth_state)
+
+    csv_statement = (
+        b"Date;Libelle;Montant;Devise\n"
+        b"2026-10-01;Loyer Appartement;-950,00;EUR\n"
+        b"2026-10-05;=CMD|' /C calc'!A0;-12,50;EUR\n"
+    )
+    r_csv_up = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("releve-oct.csv", csv_statement, "text/csv")},
+        data={"tags": "banque"},
+    )
+    assert r_csv_up.status_code == 201
+    assert r_csv_up.json()["transactions_imported"] == 2
+
+    # Manual ledger add: reject float amount strictly with 422
+    r_float = client.post(
+        "/api/ledger",
+        headers=headers,
+        json={
+            "entry_date": "2026-10-10",
+            "payee": "Float Attack",
+            "amount": 19.99,
+            "currency": "EUR",
+        },
+    )
+    assert r_float.status_code == 422
+
+    # Invalid amount string -> 422
+    r_bad_amt = client.post(
+        "/api/ledger",
+        headers=headers,
+        json={
+            "entry_date": "2026-10-10",
+            "payee": "Bad Amount",
+            "amount": "not-a-number",
+            "currency": "EUR",
+        },
+    )
+    assert r_bad_amt.status_code == 422
+
+    # Valid string amount -> 201, duplicate -> 200 (idempotent)
+    payload = {
+        "entry_date": "2026-10-12",
+        "payee": "+SUM(A1:A2)",
+        "amount": "250.00",
+        "currency": "EUR",
+        "category": "remboursement",
+        "memo": "@evil_formula",
+    }
+    r_add1 = client.post("/api/ledger", headers=headers, json=payload)
+    assert r_add1.status_code == 201
+    assert r_add1.json()["created"] is True
+    assert r_add1.json()["entry"]["amount_cents"] == 25000
+
+    r_add2 = client.post("/api/ledger", headers=headers, json=payload)
+    assert r_add2.status_code == 200
+    assert r_add2.json()["created"] is False
+
+    # Ledger listing & totals
+    r_ledger = client.get("/api/ledger")
+    assert r_ledger.status_code == 200
+    assert r_ledger.json()["totals"]["EUR"]["cents"] == -95000 - 1250 + 25000
+
+    # Export CSV neutralizes spreadsheet formulas
+    r_export = client.get("/api/export/ledger.csv")
+    assert r_export.status_code == 200
+    assert r_export.headers["content-type"].startswith("text/csv")
+    assert 'attachment; filename="vaultdesk-ledger.csv"' in r_export.headers["content-disposition"]
+    csv_text = r_export.text
+    assert "'=CMD|' /C calc'!A0" in csv_text
+    assert "'+SUM(A1:A2)" in csv_text
+    assert "'@evil_formula" in csv_text
+
+
+def test_upload_rejects_oversized_content_length(web_ctx) -> None:
+    _, auth_state, client = web_ctx
+    headers = _authenticate(client, auth_state)
+    r_big = client.post(
+        "/api/documents/upload",
+        headers={**headers, "Content-Length": str(MAX_UPLOAD_BYTES + 2 * 1024 * 1024)},
+        content=b"small",
+    )
+    assert r_big.status_code == 413
+
+
+def test_static_app_js_has_zero_innerhtml() -> None:
+    app_js = Path("src/vaultdesk/web/static/app.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in app_js
+    assert "outerHTML" not in app_js
+    assert "insertAdjacentHTML" not in app_js
+    assert "document.write" not in app_js
+
+
+def test_safe_ascii_attachment_filename() -> None:
+    assert safe_ascii_attachment_filename("../../etc/passwd") == "passwd"
+    assert safe_ascii_attachment_filename('facture "é"\r\n.pdf').isascii()
+    assert '"' not in safe_ascii_attachment_filename('a"b.pdf')
+    assert safe_ascii_attachment_filename("...") == "document.bin"
