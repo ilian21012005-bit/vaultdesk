@@ -5,14 +5,20 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
+import sqlite3
+import stat
+import threading
 from datetime import date
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+import vaultdesk.store.vault as vault_mod
 from vaultdesk.crypto import KdfParams, KeyManifest, unlock_key_manifest
 from vaultdesk.store import (
+    MAX_ABS_AMOUNT_CENTS,
     DuplicateDocumentError,
     VaultError,
     VaultIntegrityError,
@@ -500,3 +506,267 @@ def test_passphrase_rotation(tmp_path: Path) -> None:
         hits = reopened.search_documents("kept")
         assert len(hits) == 1
         assert hits[0].document.id == doc.id
+
+
+def test_check_same_thread_false_allows_worker_thread(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    with VaultStore.init_vault(
+        vault_dir,
+        _PASS,
+        kdf_params=_FAST_KDF,
+        check_same_thread=False,
+    ) as store:
+        store.add_document(b"thread-doc", "t.txt", "text/plain", "hello thread")
+
+    with VaultStore.open_vault(vault_dir, _PASS, check_same_thread=False) as store:
+        results: list[int] = []
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                results.append(len(store.list_documents()))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=5.0)
+        assert not errors
+        assert results == [1]
+
+    # Default check_same_thread=True still enforces thread affinity.
+    with VaultStore.open(vault_dir, _PASS) as strict_store:
+        thread_err: list[BaseException] = []
+
+        def bad_worker() -> None:
+            try:
+                strict_store.list_documents()
+            except BaseException as exc:
+                thread_err.append(exc)
+
+        t2 = threading.Thread(target=bad_worker)
+        t2.start()
+        t2.join(timeout=5.0)
+        assert len(thread_err) == 1
+        assert isinstance(thread_err[0], sqlite3.ProgrammingError)
+
+
+def test_permissions_hardening_0700_and_0600(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    # Pre-create with overly permissive mode to verify explicit chmod hardening.
+    vault_dir.mkdir(mode=0o755)
+    os.chmod(vault_dir, 0o755)  # noqa: S103
+
+    with _init_fast(vault_dir) as store:
+        doc = store.add_document(b"secret", "s.txt", "text/plain", "secret text")
+        assert stat.S_IMODE(vault_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((vault_dir / "blobs").stat().st_mode) == 0o700
+        assert stat.S_IMODE((vault_dir / "vault.lock").stat().st_mode) == 0o600
+        assert stat.S_IMODE((vault_dir / "vault.key.json").stat().st_mode) == 0o600
+        snap = vault_dir / f"vault.{store.generation:08d}.sealed"
+        assert stat.S_IMODE(snap.stat().st_mode) == 0o600
+        blob = vault_dir / "blobs" / f"{doc.blob_id}.blob"
+        assert stat.S_IMODE(blob.stat().st_mode) == 0o600
+
+
+def test_amount_cents_bounds_and_python_overflow_free_summary(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        with pytest.raises(ValueError, match="out of bounds"):
+            store.add_document(
+                b"doc",
+                "big.txt",
+                "text/plain",
+                "big",
+                amount_cents=MAX_ABS_AMOUNT_CENTS + 1,
+                currency="EUR",
+            )
+        with pytest.raises(ValueError, match="out of bounds"):
+            store.add_ledger_entry(
+                entry_date="2026-11-01",
+                payee="Too Big",
+                amount_cents=MAX_ABS_AMOUNT_CENTS + 1,
+                currency="EUR",
+            )
+        with pytest.raises(ValueError, match="out of bounds"):
+            store.add_ledger_entry(
+                entry_date="2026-11-01",
+                payee="Too Negative",
+                amount_cents=-(MAX_ABS_AMOUNT_CENTS + 1),
+                currency="EUR",
+            )
+
+        # Sum 10 entries of MAX_ABS_AMOUNT_CENTS (10^16 total, still huge and exact in Python).
+        # Verify Python summation handles arbitrarily large sums cleanly.
+        large = MAX_ABS_AMOUNT_CENTS
+        batch = [
+            {
+                "entry_date": f"2026-11-{i + 1:02d}",
+                "payee": f"Mega {i}",
+                "amount_cents": large,
+                "currency": "EUR",
+                "external_ref": f"REF-{i}",
+            }
+            for i in range(10)
+        ]
+        added, skipped = store.add_ledger_entries_batch(batch)
+        assert (added, skipped) == (10, 0)
+        assert store.ledger_summary() == {"EUR": 10 * large}
+
+
+def test_add_ledger_entries_batch_idempotency_single_gen_and_prevalidation(
+    tmp_path: Path,
+) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        gen0 = store.generation
+
+        # Pre-validation rejects entire batch before mutating DB if any entry is invalid.
+        with pytest.raises(ValueError, match="out of bounds"):
+            store.add_ledger_entries_batch(
+                [
+                    {
+                        "entry_date": "2026-11-01",
+                        "payee": "Valid One",
+                        "amount_cents": 1000,
+                        "currency": "EUR",
+                    },
+                    {
+                        "entry_date": "2026-11-02",
+                        "payee": "Invalid Two",
+                        "amount_cents": MAX_ABS_AMOUNT_CENTS + 5,
+                        "currency": "EUR",
+                    },
+                ]
+            )
+        assert store.list_ledger() == []
+        assert store.generation == gen0
+
+        # Batch with 3 unique entries + 1 intra-batch duplicate seals only ONCE.
+        entries = [
+            {
+                "entry_date": "2026-11-01",
+                "payee": "Alpha",
+                "amount_cents": -1500,
+                "currency": "eur",
+                "external_ref": "R1",
+            },
+            {
+                "entry_date": "2026-11-02",
+                "payee": "Beta",
+                "amount_cents": 25000,
+                "currency": "EUR",
+                "external_ref": "R2",
+            },
+            {
+                "entry_date": "2026-11-01",
+                "payee": "  alpha ",
+                "amount_cents": -1500,
+                "currency": "EUR",
+                "external_ref": " R1 ",
+            },
+            {
+                "entry_date": "2026-11-03",
+                "payee": "Gamma",
+                "amount_cents": -500,
+                "currency": "USD",
+                "external_ref": "R3",
+            },
+        ]
+        added, skipped = store.add_ledger_entries_batch(entries)
+        assert (added, skipped) == (3, 1)
+        assert store.generation == gen0 + 1
+
+        # Re-submitting identical batch skips all and does NOT increment generation.
+        added2, skipped2 = store.add_ledger_entries_batch(entries)
+        assert (added2, skipped2) == (0, 4)
+        assert store.generation == gen0 + 1
+
+
+def test_overview_stats_counts_and_totals(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    ref_today = date(2026, 11, 21)
+    with _init_fast(vault_dir) as store:
+        d1 = store.add_document(
+            b"doc-one",
+            "one.txt",
+            "text/plain",
+            "extracted body one",
+            tags=("tax", "2026"),
+            deadlines=(
+                ("2026-11-10", "overdue item", "payment", "overdue"),
+                ("2026-11-25", "due soon item", "renewal", "soon"),
+                ("2027-01-15", "upcoming item", "notice", "later"),
+            ),
+        )
+        store.add_document(
+            b"doc-two",
+            "two.txt",
+            "text/plain",
+            "extracted body two",
+            tags=("2026", "bank"),
+        )
+        store.add_ledger_entries_batch(
+            [
+                {
+                    "entry_date": "2026-11-01",
+                    "payee": "Vendor",
+                    "amount_cents": -5000,
+                    "currency": "EUR",
+                    "doc_id": d1.id,
+                },
+                {
+                    "entry_date": "2026-11-02",
+                    "payee": "Client",
+                    "amount_cents": 20000,
+                    "currency": "EUR",
+                },
+            ]
+        )
+
+        stats = store.overview_stats(today=ref_today)
+        assert stats == {
+            "document_count": 2,
+            "open_deadlines": 3,
+            "overdue_deadlines": 1,
+            "due_soon_deadlines": 1,
+            "ledger_totals": {"EUR": 15000},
+            "tags": ["2026", "bank", "tax"],
+            "generation": store.generation,
+        }
+
+
+def test_commit_snapshot_failure_rolls_back_in_memory_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        store.add_document(b"committed-doc", "ok.txt", "text/plain", "committed")
+        gen_before = store.generation
+
+        real_atomic_write = vault_mod._atomic_write_bytes
+
+        def failing_snapshot_write(path: Path, data: bytes, mode: int = 0o600) -> None:
+            if path.name.endswith(".sealed"):
+                raise OSError("Simulated ENOSPC during snapshot write")
+            real_atomic_write(path, data, mode=mode)
+
+        monkeypatch.setattr(vault_mod, "_atomic_write_bytes", failing_snapshot_write)
+
+        with pytest.raises(OSError, match="Simulated ENOSPC"):
+            store.add_document(b"uncommitted-doc", "fail.txt", "text/plain", "should rollback")
+
+        # In-memory DB must have rolled back to match last valid sealed snapshot on disk!
+        assert store.generation == gen_before
+        docs = store.list_documents()
+        assert len(docs) == 1
+        assert docs[0].filename == "ok.txt"
+        assert store.search_documents("rollback") == []
+
+        # Restoring disk writes allows subsequent commits and full verify() to succeed.
+        monkeypatch.setattr(vault_mod, "_atomic_write_bytes", real_atomic_write)
+        store.add_document(b"recovered-doc", "recovered.txt", "text/plain", "recovered")
+        assert store.generation == gen_before + 1
+        assert len(store.list_documents()) == 2
+        assert store.verify().ok is True

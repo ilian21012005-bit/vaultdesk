@@ -18,13 +18,14 @@ from typing import Any
 
 from vaultdesk.crypto import CryptoError, KdfParams, disable_core_dumps
 from vaultdesk.domain import Money, parse_money
-from vaultdesk.ingest import IngestError, ingest_bytes
+from vaultdesk.ingest import FileTooLargeError, IngestError, ingest_bytes
 from vaultdesk.store import DuplicateDocumentError, VaultError, VaultIntegrityError, VaultStore
 
 DEFAULT_VAULT_DIR = Path.home() / ".local" / "share" / "vaultdesk"
 DEFAULT_PASSPHRASE_ENV = "VAULTDESK_PASSPHRASE"  # noqa: S105
 NEW_PASSPHRASE_ENV = "VAULTDESK_NEW_PASSPHRASE"  # noqa: S105
 DEFAULT_SERVE_PORT = 8765
+DEFAULT_MAX_INGEST_BYTES = 25 * 1024 * 1024
 
 
 class CliUsageError(Exception):
@@ -185,36 +186,10 @@ def _add_global_flags(parser: argparse.ArgumentParser, *, suppress_defaults: boo
         )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Construct the VaultDesk CLI argument parser."""
-    global_parent = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    _add_global_flags(global_parent, suppress_defaults=True)
-
-    parser = argparse.ArgumentParser(
-        prog="vaultdesk",
-        description="Local-first encrypted document vault & financial/deadline tracker.",
-        allow_abbrev=False,
-    )
-    _add_global_flags(parser, suppress_defaults=False)
-
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    # init
-    init_p = subparsers.add_parser(
-        "init",
-        parents=[global_parent],
-        allow_abbrev=False,
-        help="Initialize a new encrypted vault",
-    )
-    init_p.add_argument(
-        "--fast-kdf",
-        action="store_true",
-        default=False,
-        help="Use low-cost Argon2id parameters (tests/dev only)",
-    )
-    init_p.set_defaults(handler=_cmd_init)
-
-    # ingest
+def _add_document_subparsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    global_parent: argparse.ArgumentParser,
+) -> None:
     ingest_p = subparsers.add_parser(
         "ingest",
         parents=[global_parent],
@@ -235,7 +210,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ingest_p.set_defaults(handler=_cmd_ingest)
 
-    # search
     search_p = subparsers.add_parser(
         "search",
         parents=[global_parent],
@@ -247,7 +221,6 @@ def build_parser() -> argparse.ArgumentParser:
     search_p.add_argument("--limit", type=int, default=50, help="Maximum number of results")
     search_p.set_defaults(handler=_cmd_search)
 
-    # due
     due_p = subparsers.add_parser(
         "due",
         parents=[global_parent],
@@ -269,7 +242,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     due_p.set_defaults(handler=_cmd_due)
 
-    # ledger & ledger add
+
+def _add_finance_subparsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    global_parent: argparse.ArgumentParser,
+) -> None:
     ledger_p = subparsers.add_parser(
         "ledger",
         parents=[global_parent],
@@ -300,16 +277,6 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_add_p.add_argument("--ref", default="", help="Optional external reference")
     ledger_add_p.set_defaults(handler=_cmd_ledger_add)
 
-    # verify
-    verify_p = subparsers.add_parser(
-        "verify",
-        parents=[global_parent],
-        allow_abbrev=False,
-        help="Verify vault cryptographic integrity, blobs, SQLite, and audit chain",
-    )
-    verify_p.set_defaults(handler=_cmd_verify)
-
-    # export
     export_p = subparsers.add_parser(
         "export",
         parents=[global_parent],
@@ -331,7 +298,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export_p.set_defaults(handler=_cmd_export)
 
-    # rotate-passphrase
+
+def _add_maintenance_subparsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    global_parent: argparse.ArgumentParser,
+) -> None:
+    init_p = subparsers.add_parser(
+        "init",
+        parents=[global_parent],
+        allow_abbrev=False,
+        help="Initialize a new encrypted vault",
+    )
+    init_p.add_argument(
+        "--fast-kdf",
+        action="store_true",
+        default=False,
+        help="Use low-cost Argon2id parameters (tests/dev only)",
+    )
+    init_p.set_defaults(handler=_cmd_init)
+
+    verify_p = subparsers.add_parser(
+        "verify",
+        parents=[global_parent],
+        allow_abbrev=False,
+        help="Verify vault cryptographic integrity, blobs, SQLite, and audit chain",
+    )
+    verify_p.set_defaults(handler=_cmd_verify)
+
     rotate_p = subparsers.add_parser(
         "rotate-passphrase",
         parents=[global_parent],
@@ -346,7 +339,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rotate_p.set_defaults(handler=_cmd_rotate_passphrase)
 
-    # serve
     serve_p = subparsers.add_parser(
         "serve",
         parents=[global_parent],
@@ -368,6 +360,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_p.set_defaults(handler=_cmd_serve)
 
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the VaultDesk CLI argument parser."""
+    global_parent = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    _add_global_flags(global_parent, suppress_defaults=True)
+
+    parser = argparse.ArgumentParser(
+        prog="vaultdesk",
+        description="Local-first encrypted document vault & financial/deadline tracker.",
+        allow_abbrev=False,
+    )
+    _add_global_flags(parser, suppress_defaults=False)
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    _add_maintenance_subparsers(subparsers, global_parent)
+    _add_document_subparsers(subparsers, global_parent)
+    _add_finance_subparsers(subparsers, global_parent)
     return parser
 
 
@@ -388,13 +397,26 @@ def _cmd_ingest(args: argparse.Namespace, vault_dir: Path, passphrase: str) -> i
     if not file_path.is_file():
         raise CliRuntimeError(f"File not found: {file_path}")
 
+    max_bytes = DEFAULT_MAX_INGEST_BYTES
     try:
-        raw_bytes = file_path.read_bytes()
+        file_size = file_path.stat().st_size
+        if file_size > max_bytes:
+            raise FileTooLargeError(f"Input size {file_size} exceeds limit of {max_bytes} bytes")
+        with file_path.open("rb") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
     except OSError as exc:
         raise CliRuntimeError(f"Unable to read file {file_path}: {exc}") from exc
 
+    if len(raw_bytes) > max_bytes:
+        raise FileTooLargeError(f"Input size exceeds limit of {max_bytes} bytes")
+
     currency = str(args.currency).strip().upper()
-    result = ingest_bytes(raw_bytes, file_path.name, default_currency=currency)
+    result = ingest_bytes(
+        raw_bytes,
+        file_path.name,
+        max_input_bytes=max_bytes,
+        default_currency=currency,
+    )
 
     deadline_tuples = [
         (d.due_date.isoformat(), d.label, d.kind, d.source_excerpt) for d in result.deadlines
@@ -415,20 +437,21 @@ def _cmd_ingest(args: argparse.Namespace, vault_dir: Path, passphrase: str) -> i
             currency=invoice_currency,
             deadlines=deadline_tuples,
         )
-        for tx in result.transactions:
-            _, created = store.add_ledger_entry(
-                tx.entry_date,
-                tx.payee,
-                tx.amount_cents,
-                tx.currency,
-                memo=tx.memo,
-                doc_id=doc.id,
-                external_ref=tx.external_ref,
+        if result.transactions:
+            tx_added, tx_skipped = store.add_ledger_entries_batch(
+                [
+                    {
+                        "entry_date": tx.entry_date,
+                        "payee": tx.payee,
+                        "amount_cents": tx.amount_cents,
+                        "currency": tx.currency,
+                        "memo": tx.memo,
+                        "doc_id": doc.id,
+                        "external_ref": tx.external_ref,
+                    }
+                    for tx in result.transactions
+                ]
             )
-            if created:
-                tx_added += 1
-            else:
-                tx_skipped += 1
 
     if args.json_output:
         _emit_json(

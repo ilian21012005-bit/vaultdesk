@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{CSRF_TOKEN}}">
+  <title>VaultDesk — Coffre local chiffré</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">VD</span>
+        <div class="brand-text">
+          <span class="brand-name">VaultDesk</span>
+          <span class="brand-sub">Coffre local chiffré</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="vault-status-pill" class="status-pill status-neutral" aria-live="polite">
+          Chargement…
+        </span>
+        <button id="btn-verify" type="button" class="btn btn-secondary">
+          Vérifier l'intégrité
+        </button>
+        <a id="btn-export-csv" href="/api/export/ledger.csv" class="btn btn-primary">
+          Exporter CSV
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container" role="main">
+    <section class="kpi-grid" aria-label="Indicateurs du coffre">
+      <article class="kpi-card">
+        <span class="kpi-label">Documents</span>
+        <strong id="kpi-documents" class="kpi-value">—</strong>
+        <span id="kpi-generation" class="kpi-meta">Génération —</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Échéances actives</span>
+        <strong id="kpi-deadlines" class="kpi-value">—</strong>
+        <span id="kpi-overdue" class="kpi-meta">—</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Solde financier</span>
+        <strong id="kpi-balance" class="kpi-value">—</strong>
+        <span id="kpi-currencies" class="kpi-meta">Multi-devises exactes</span>
+      </article>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="Sections VaultDesk">
+      <button
+        id="tab-documents"
+        type="button"
+        role="tab"
+        aria-selected="true"
+        aria-controls="panel-documents"
+        class="tab-btn is-active"
+        data-tab="documents"
+      >
+        Documents
+      </button>
+      <button
+        id="tab-deadlines"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-deadlines"
+        class="tab-btn"
+        data-tab="deadlines"
+      >
+        Échéances
+      </button>
+      <button
+        id="tab-ledger"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-ledger"
+        class="tab-btn"
+        data-tab="ledger"
+      >
+        Finances
+      </button>
+    </nav>
+
+    <section id="panel-documents" class="tab-panel" role="tabpanel" aria-labelledby="tab-documents">
+      <div class="workspace-grid">
+        <div class="workspace-main">
+          <div class="toolbar">
+            <div class="search-wrap">
+              <label for="search-input" class="sr-only">Rechercher dans le coffre</label>
+              <input
+                id="search-input"
+                type="search"
+                class="input search-input"
+                placeholder="Rechercher (FTS5)… appuyez sur /"
+                autocomplete="off"
+              >
+              <button id="btn-clear-search" type="button" class="btn btn-ghost" hidden>
+                Effacer
+              </button>
+            </div>
+            <div id="tag-chips" class="chip-row" aria-label="Filtres par tag"></div>
+          </div>
+
+          <form id="upload-form" class="card upload-card">
+            <div class="upload-header">
+              <h2>Importer un document</h2>
+              <span class="muted small">PDF, Markdown, TXT, CSV, OFX · max 25 Mio</span>
+            </div>
+            <div class="upload-controls">
+              <label class="file-dropzone" for="upload-file">
+                <input
+                  id="upload-file"
+                  name="file"
+                  type="file"
+                  accept=".pdf,.md,.markdown,.txt,.csv,.ofx,.qfx"
+                  required
+                >
+                <span id="upload-file-label">Choisir un fichier ou glisser-déposer</span>
+              </label>
+              <input
+                id="upload-tags"
+                name="tags"
+                type="text"
+                class="input"
+                placeholder="Tags (ex: facture, impots)"
+                autocomplete="off"
+              >
+              <button id="btn-upload" type="submit" class="btn btn-primary">
+                Chiffrer &amp; importer
+              </button>
+            </div>
+          </form>
+
+          <div id="documents-state" class="state-banner" hidden></div>
+          <div id="documents-list" class="doc-list" aria-live="polite"></div>
+        </div>
+
+        <aside id="doc-preview-panel" class="card preview-panel" aria-label="Aperçu du document">
+          <div class="preview-header">
+            <h2 id="preview-title">Aperçu du document</h2>
+            <button id="btn-close-preview" type="button" class="btn btn-ghost btn-sm" hidden>
+              Fermer
+            </button>
+          </div>
+          <div id="preview-empty" class="empty-state">
+            Sélectionnez un document pour consulter son texte extrait en sécurité et ses échéances.
+          </div>
+          <div id="preview-content" hidden>
+            <dl id="preview-meta" class="meta-grid"></dl>
+            <div class="preview-actions">
+              <a id="preview-download" href="#" class="btn btn-secondary btn-sm">Télécharger</a>
+              <button id="preview-delete" type="button" class="btn btn-danger btn-sm">
+                Supprimer
+              </button>
+            </div>
+            <div class="preview-section">
+              <h3>Échéances liées</h3>
+              <ul id="preview-deadlines" class="compact-list"></ul>
+            </div>
+            <div class="preview-section">
+              <h3>Texte extrait (brut sécurisé)</h3>
+              <pre id="preview-text" class="extracted-text"></pre>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section
+      id="panel-deadlines"
+      class="tab-panel"
+      role="tabpanel"
+      aria-labelledby="tab-deadlines"
+      hidden
+    >
+      <div class="panel-header">
+        <h2>Échéances &amp; rappels</h2>
+        <label class="toggle-label">
+          <input id="toggle-done-deadlines" type="checkbox">
+          <span>Afficher les échéances terminées</span>
+        </label>
+      </div>
+      <div id="deadlines-state" class="state-banner" hidden></div>
+      <div id="deadlines-list" class="card-list" aria-live="polite"></div>
+    </section>
+
+    <section
+      id="panel-ledger"
+      class="tab-panel"
+      role="tabpanel"
+      aria-labelledby="tab-ledger"
+      hidden
+    >
+      <div class="panel-header">
+        <h2>Journal financier</h2>
+        <div id="ledger-totals-bar" class="chip-row"></div>
+      </div>
+
+      <form id="ledger-form" class="card ledger-form">
+        <h3>Nouvelle écriture</h3>
+        <div class="form-grid">
+          <label class="field">
+            <span>Date</span>
+            <input id="ledger-date" name="entry_date" type="date" class="input" required>
+          </label>
+          <label class="field">
+            <span>Tiers / Libellé</span>
+            <input
+              id="ledger-payee"
+              name="payee"
+              type="text"
+              class="input"
+              placeholder="EDF, Loyers…"
+              required
+            >
+          </label>
+          <label class="field">
+            <span>Montant</span>
+            <input
+              id="ledger-amount"
+              name="amount"
+              type="text"
+              class="input"
+              placeholder="-84.50 ou 1200,00"
+              required
+            >
+          </label>
+          <label class="field">
+            <span>Devise</span>
+            <input
+              id="ledger-currency"
+              name="currency"
+              type="text"
+              class="input"
+              value="EUR"
+              maxlength="3"
+              required
+            >
+          </label>
+          <label class="field">
+            <span>Catégorie</span>
+            <input
+              id="ledger-category"
+              name="category"
+              type="text"
+              class="input"
+              placeholder="facture, énergie…"
+            >
+          </label>
+          <label class="field">
+            <span>Mémo</span>
+            <input
+              id="ledger-memo"
+              name="memo"
+              type="text"
+              class="input"
+              placeholder="Référence ou note"
+            >
+          </label>
+        </div>
+        <div class="form-actions">
+          <button id="btn-ledger-submit" type="submit" class="btn btn-primary">
+            Enregistrer l'écriture
+          </button>
+        </div>
+      </form>
+
+      <div id="ledger-state" class="state-banner" hidden></div>
+      <div class="table-wrap card">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Tiers</th>
+              <th>Catégorie</th>
+              <th>Mémo</th>
+              <th class="num-col">Montant</th>
+            </tr>
+          </thead>
+          <tbody id="ledger-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+</body>
+</html>

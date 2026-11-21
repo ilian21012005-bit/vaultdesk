@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import importlib.util
 from collections.abc import Callable
@@ -264,3 +265,14 @@ def test_csv_explicit_currency_short_rows_and_exact_size_boundary() -> None:
     assert res.extracted_text == "hello world"
     with pytest.raises(ValueError, match="max_input_bytes"):
         ingest_bytes(exact, "note.md", max_input_bytes=0)
+
+
+def test_csv_field_size_limit_error_raises_ingest_error() -> None:
+    prev_limit = csv.field_size_limit()
+    try:
+        csv.field_size_limit(32)
+        oversized_csv = b"date,payee,amount\n2026-08-01," + (b"A" * 64) + b",10.00\n"
+        with pytest.raises(IngestError, match="Malformed CSV input"):
+            parse_csv_statement(oversized_csv)
+    finally:
+        csv.field_size_limit(prev_limit)

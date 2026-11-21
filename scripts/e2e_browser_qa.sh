@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AGENT_BROWSER="${AGENT_BROWSER:-$HOME/.local/bin/agent-browser}"
@@ -8,6 +9,7 @@ VAULT_DIR="$TMP_DIR/vault"
 FIXTURE_MD="$TMP_DIR/facture-edf-xss.md"
 SERVER_LOG="$TMP_DIR/server.log"
 SESSION="vaultdesk-e2e-$$"
+E2E_PASS="e2e-test-passphrase"
 SERVER_PID=""
 
 if [[ ! -x "$AGENT_BROWSER" ]]; then
@@ -38,14 +40,19 @@ XSS probe: <script>window.__xss=true</script>
 EOF
 
 echo "[e2e] Initializing temporary encrypted vault in $VAULT_DIR..."
-uv run --directory "$ROOT_DIR" python - "$VAULT_DIR" <<'PY'
+E2E_PASS="$E2E_PASS" uv run --directory "$ROOT_DIR" python - "$VAULT_DIR" <<'PY'
+import os
 import sys
 from pathlib import Path
 from vaultdesk.crypto import KdfParams
 from vaultdesk.store import VaultStore
 
 vault_dir = Path(sys.argv[1])
-store = VaultStore.init_vault(vault_dir, "e2e-test-passphrase", kdf_params=KdfParams.fast_for_tests())
+store = VaultStore.init_vault(
+    vault_dir,
+    os.environ["E2E_PASS"],
+    kdf_params=KdfParams.fast_for_tests(),
+)
 store.add_ledger_entry(
     entry_date="2026-11-01",
     payee="EDF Energie",
@@ -58,12 +65,19 @@ store.close()
 PY
 
 echo "[e2e] Starting VaultDesk local web server on 127.0.0.1:0..."
-uv run --directory "$ROOT_DIR" python - "$VAULT_DIR" >"$SERVER_LOG" 2>&1 <<'PY' &
+E2E_PASS="$E2E_PASS" uv run --directory "$ROOT_DIR" python - "$VAULT_DIR" >"$SERVER_LOG" 2>&1 <<'PY' &
+import os
 import sys
 from pathlib import Path
 from vaultdesk.web import run_server
 
-run_server(Path(sys.argv[1]), "e2e-test-passphrase", host="127.0.0.1", port=0, open_browser=False)
+run_server(
+    Path(sys.argv[1]),
+    os.environ["E2E_PASS"],
+    host="127.0.0.1",
+    port=0,
+    open_browser=False,
+)
 PY
 SERVER_PID=$!
 
