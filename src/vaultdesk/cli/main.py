@@ -36,13 +36,17 @@ class CliRuntimeError(Exception):
     """Raised on operational CLI errors (exit code 1)."""
 
 
+def _default_vault_dir() -> Path:
+    return Path.home() / ".local" / "share" / "vaultdesk"
+
+
 def _resolve_vault_dir(raw_vault: str | None) -> Path:
     if raw_vault is not None and raw_vault.strip():
         return Path(raw_vault).expanduser()
     env_dir = os.environ.get("VAULTDESK_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
-    return DEFAULT_VAULT_DIR
+    return _default_vault_dir()
 
 
 def _acquire_passphrase(
