@@ -25,8 +25,8 @@
         "Deterministic deadline/renewal & invoice amount extraction works on FR/EN text"
       ],
       "verify_cmd": "uv run pytest tests/test_domain.py -v",
-      "passes": false,
-      "commit": null
+      "passes": true,
+      "commit": "f02-f03"
     },
     {
       "id": "F03",
@@ -38,8 +38,8 @@
         "AES-256-GCM seal/open enforces AAD tampering detection and wrong-passphrase rejection"
       ],
       "verify_cmd": "uv run pytest tests/test_crypto.py -v",
-      "passes": false,
-      "commit": null
+      "passes": true,
+      "commit": "f02-f03"
     },
     {
       "id": "F04",
