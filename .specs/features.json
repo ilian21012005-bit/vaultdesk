@@ -52,8 +52,8 @@
         "SHA-256 deduplication and integer-cent ledger idempotency verified"
       ],
       "verify_cmd": "uv run pytest tests/test_store.py -v",
-      "passes": false,
-      "commit": null
+      "passes": true,
+      "commit": "f04-f05"
     },
     {
       "id": "F05",
@@ -65,8 +65,8 @@
         "Red-Team hostile fixtures (path traversal filenames, malformed PDF, XSS payload, CSV injection, NaN/overflow, duplicates) all neutralized"
       ],
       "verify_cmd": "uv run pytest tests/test_ingest.py -v",
-      "passes": false,
-      "commit": null
+      "passes": true,
+      "commit": "f04-f05"
     },
     {
       "id": "F06",
