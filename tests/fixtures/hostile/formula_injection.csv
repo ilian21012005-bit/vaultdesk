@@ -1,0 +1,11 @@
+Date;Libellé;Montant;Devise;Référence
+15/05/2026;ACME Hosting;-129,90;EUR;REF-001
+16/05/2026;Formula Exec;=CMD|' /C calc'!A0;EUR;REF-BAD-1
+17/05/2026;Formula Plus;+1+1;EUR;REF-BAD-2
+18/05/2026;Formula Minus;-2+3;EUR;REF-BAD-3
+19/05/2026;Formula At;@SUM(A1);EUR;REF-BAD-4
+20/05/2026;Bad NaN;NaN;EUR;REF-BAD-5
+21/05/2026;Bad Inf;Infinity;EUR;REF-BAD-6
+22/05/2026;Bad Overflow;1e309;EUR;REF-BAD-7
+23/05/2026;<script>alert(1)</script><img src=x onerror=alert(2)>;450,25;EUR;REF-002
+24/05/2026;Client Retainer;1 250,50;EUR;REF-003
