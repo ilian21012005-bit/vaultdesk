@@ -1,8 +1,26 @@
 # VaultDesk
 
+[![CI](https://github.com/ilian21012005-bit/vaultdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/ilian21012005-bit/vaultdesk/actions/workflows/ci.yml)
+[![Python 3.14+](https://img.shields.io/badge/python-3.14%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **Local-first, zero-daemon encrypted personal document vault, financial ledger, and deadline tracker.**
 
 VaultDesk stores your invoices, bank statements (CSV/OFX), PDFs, and Markdown notes inside an authenticated encrypted vault (`AES-256-GCM` + `Argon2id`), indexes them in an **in-memory SQLite FTS5** engine, extracts payment/renewal deadlines automatically, and launches an on-demand hardened `127.0.0.1` web workspace only while you use it.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI["CLI / Starlette UI (127.0.0.1)"] --> Ingest["Ingest Pipeline (bwrap + prlimit + pdftotext)"]
+    Ingest --> Domain["Pure Domain (Money int cents, FTS5 sanitizer, Deadlines, .ics, CSV)"]
+    Domain --> Store["In-RAM SQLite FTS5 Store (deserialize / serialize)"]
+    Store --> Crypto["Crypto Engine (Argon2id + HKDF-SHA256 + AES-256-GCM)"]
+    Crypto --> Disk["Vault Dir (vault.key.json, vault.*.sealed, blobs/*.blob, audit.jsonl)"]
+    Disk --> Backup["Portable Encrypted Backup (.tar.gz + backup-manifest.json)"]
+```
 
 ---
 
@@ -18,6 +36,8 @@ VaultDesk is engineered around strict defense-in-depth with zero background daem
   - The SQLite database (`documents`, `documents_fts`, `deadlines`, `ledger_entries`) lives strictly in RAM via `deserialize()` / `serialize(name="main")`. Unencrypted SQLite pages never touch disk.
 - **Tamper-Evident Audit Log**:
   - Every mutation appends an **HMAC-SHA256** chained entry to `audit.jsonl`, cross-pinned in the sealed snapshot header.
+- **Portable Encrypted Backups**:
+  - `vaultdesk backup` / `GET /api/export/backup.tar.gz` packages only ciphertext snapshots, `vault.key.json`, ciphertext blobs, and `audit.jsonl` with a deterministic `0600` `.tar.gz` and SHA-256 `backup-manifest.json`. `vaultdesk verify-backup` validates every member in memory without disk extraction, blocking symlinks, hardlinks, devices, path traversal, and tampering.
 - **Sandboxed PDF Extraction**:
   - `pdftotext` executes inside an isolated `bwrap` + `prlimit` sandbox (`--unshare-all`, read-only bind, `--die-with-parent`, isolated process group, strict output byte and time limits).
 - **Exact Financial Arithmetic**:
@@ -43,7 +63,7 @@ cd vaultdesk
 uv sync
 ```
 
-Initialize a vault and launch the web workspace:
+Initialize a vault, back it up, and launch the web workspace:
 
 ```bash
 # 1. Initialize your encrypted vault (default: ~/.local/share/vaultdesk)
@@ -59,7 +79,11 @@ uv run vaultdesk search "invoice utilities"
 # 4. Check upcoming/overdue deadlines
 uv run vaultdesk due
 
-# 5. Launch the local Web UI (prints a one-time authenticated URL)
+# 5. Create and verify a portable encrypted backup (.tar.gz)
+uv run vaultdesk backup --output ~/Backups/vaultdesk-backup.tar.gz
+uv run vaultdesk verify-backup ~/Backups/vaultdesk-backup.tar.gz
+
+# 6. Launch the local Web UI (prints a one-time authenticated URL)
 uv run vaultdesk serve --open
 ```
 
@@ -75,6 +99,8 @@ uv run vaultdesk serve --open
 - `vaultdesk due [--all] [--notify]` — List deadlines with urgency classification (`overdue`, `due_soon`, `upcoming`) and optional `notify-send` alerts.
 - `vaultdesk ledger [--currency CCY]` / `vaultdesk ledger add ...` — Track multi-currency entries in exact cents.
 - `vaultdesk export --format csv [--output FILE]` — Export ledger CSV with spreadsheet formula neutralization.
+- `vaultdesk backup --output PATH [--json]` — Create a deterministic `0600` encrypted `.tar.gz` backup with SHA-256 `backup-manifest.json`.
+- `vaultdesk verify-backup PATH [--json]` — Safely verify an encrypted backup archive without extracting files to disk.
 - `vaultdesk verify` — Verify SQLite integrity, sealed snapshot HMAC/AAD, every encrypted blob SHA-256, and the entire audit chain.
 - `vaultdesk rotate-passphrase` — Atomically re-wrap the vault key manifest under a new passphrase.
 - `vaultdesk serve [--port 0] [--open]` — Start the on-demand `127.0.0.1` web server.
@@ -83,9 +109,12 @@ uv run vaultdesk serve --open
 
 - **WCAG 2.2 AA Accessible Interface**: Dark & Light themes persisted in `localStorage`, skip-link, `:focus-visible` rings, `tabular-nums`, and `prefers-reduced-motion` support.
 - **Drag & Drop Ingestion**: Drop PDF, Markdown, TXT, CSV, or OFX files with size preview and instant FTS5 indexing.
+- **Inline Document Metadata Editing**: Edit document title (`<= 200` chars) and tags (`<= 20` tags, `<= 40` chars each) directly inside the preview drawer (`PATCH /api/documents/{id}`) with atomic FTS5 re-indexing and audit logging.
+- **Portable Encrypted Backup Download**: One-click **Sauvegarde chiffrée** download (`GET /api/export/backup.tar.gz`) in the topbar.
 - **Safe Document Preview**: Inspect extracted text, SHA-256 fingerprint, linked deadlines, raw encrypted download, and native `<dialog role="alertdialog">` deletion confirmation.
 - **Deadlines & `.ics` Calendar Export**: Filter active/completed deadlines and export active deadlines as an RFC 5545 `.ics` calendar (`GET /api/export/deadlines.ics`).
 - **Finances & Category Breakdown**: Multi-currency totals, per-category income/expense breakdown (`GET /api/ledger/summary`) with pure CSS `<progress>` bars, manual entry form, and formula-safe CSV export (`GET /api/export/ledger.csv`).
+- **Keyboard Shortcuts**: Press `/` to focus search, `?` to open the native shortcuts help dialog, and `Escape` to close modals or the preview drawer.
 - **Shared-Laptop Session Lock**: One-click **Verrouiller** button (`POST /api/session/lock`) immediately invalidates the session cookie and CSRF token.
 
 ---
@@ -98,13 +127,13 @@ Run the full quality and security test suite:
 ./scripts/check.sh
 ```
 
-Run the live headless browser end-to-end QA (XSS immunity, FTS5 search, upload, deadlines, ledger, desktop & mobile viewports):
+Run the live headless browser end-to-end QA (XSS immunity, FTS5 search, upload, inline metadata edit, encrypted backup download, keyboard shortcuts, deadlines, ledger, desktop & mobile viewports):
 
 ```bash
 ./scripts/e2e_browser_qa.sh
 ```
 
-See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability disclosure policy, and [CONTRIBUTING.md](CONTRIBUTING.md) for developer guidelines.
+See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability disclosure policy, [CHANGELOG.md](CHANGELOG.md) for release notes, and [CONTRIBUTING.md](CONTRIBUTING.md) for developer guidelines.
 
 ## License
 

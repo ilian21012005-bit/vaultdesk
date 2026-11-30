@@ -10,10 +10,20 @@ from vaultdesk.store.audit import (
     hash_audit_payload,
     verify_audit_log,
 )
+from vaultdesk.store.backup import (
+    BACKUP_FORMAT_VERSION,
+    BACKUP_MANIFEST_FILENAME,
+    create_encrypted_backup,
+    verify_encrypted_backup,
+)
 from vaultdesk.store.vault import (
     MAX_ABS_AMOUNT_CENTS,
+    MAX_DOCUMENT_TAGS,
+    MAX_DOCUMENT_TITLE_CHARS,
+    MAX_TAG_CHARS,
     SNAPSHOT_VERSION,
     DeadlineRecord,
+    DocumentNotFoundError,
     DocumentRecord,
     DuplicateDocumentError,
     LedgerCategorySummary,
@@ -25,12 +35,18 @@ from vaultdesk.store.vault import (
 )
 
 __all__ = [
+    "BACKUP_FORMAT_VERSION",
+    "BACKUP_MANIFEST_FILENAME",
     "GENESIS_MAC",
     "MAX_ABS_AMOUNT_CENTS",
+    "MAX_DOCUMENT_TAGS",
+    "MAX_DOCUMENT_TITLE_CHARS",
+    "MAX_TAG_CHARS",
     "SNAPSHOT_VERSION",
     "AuditCheckResult",
     "AuditEntry",
     "DeadlineRecord",
+    "DocumentNotFoundError",
     "DocumentRecord",
     "DuplicateDocumentError",
     "LedgerCategorySummary",
@@ -42,6 +58,8 @@ __all__ = [
     "VaultStore",
     "VerificationReport",
     "append_audit_entry",
+    "create_encrypted_backup",
     "hash_audit_payload",
     "verify_audit_log",
+    "verify_encrypted_backup",
 ]

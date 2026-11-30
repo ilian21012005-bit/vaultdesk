@@ -19,7 +19,14 @@ from typing import Any
 from vaultdesk.crypto import CryptoError, KdfParams, disable_core_dumps
 from vaultdesk.domain import Money, parse_money
 from vaultdesk.ingest import FileTooLargeError, IngestError, ingest_bytes
-from vaultdesk.store import DuplicateDocumentError, VaultError, VaultIntegrityError, VaultStore
+from vaultdesk.store import (
+    DuplicateDocumentError,
+    VaultError,
+    VaultIntegrityError,
+    VaultStore,
+    create_encrypted_backup,
+    verify_encrypted_backup,
+)
 
 DEFAULT_VAULT_DIR = Path.home() / ".local" / "share" / "vaultdesk"
 DEFAULT_PASSPHRASE_ENV = "VAULTDESK_PASSPHRASE"  # noqa: S105
@@ -328,6 +335,33 @@ def _add_maintenance_subparsers(
         help="Verify vault cryptographic integrity, blobs, SQLite, and audit chain",
     )
     verify_p.set_defaults(handler=_cmd_verify)
+
+    backup_p = subparsers.add_parser(
+        "backup",
+        parents=[global_parent],
+        allow_abbrev=False,
+        help="Create a deterministic encrypted .tar.gz portable backup of the vault",
+    )
+    backup_p.add_argument(
+        "--output",
+        required=True,
+        metavar="PATH",
+        help="Destination .tar.gz backup archive path",
+    )
+    backup_p.set_defaults(handler=_cmd_backup, requires_passphrase=False)
+
+    verify_backup_p = subparsers.add_parser(
+        "verify-backup",
+        parents=[global_parent],
+        allow_abbrev=False,
+        help="Safely verify a portable encrypted .tar.gz vault backup archive",
+    )
+    verify_backup_p.add_argument(
+        "archive",
+        metavar="PATH",
+        help="Path to the .tar.gz backup archive to verify",
+    )
+    verify_backup_p.set_defaults(handler=_cmd_verify_backup, requires_passphrase=False)
 
     rotate_p = subparsers.add_parser(
         "rotate-passphrase",
@@ -732,6 +766,40 @@ def _cmd_verify(args: argparse.Namespace, vault_dir: Path, passphrase: str) -> i
     return 0 if report.ok else 1
 
 
+def _cmd_backup(args: argparse.Namespace, vault_dir: Path, _passphrase: str) -> int:
+    out_path = Path(args.output)
+    summary = create_encrypted_backup(vault_dir, out_path)
+    if args.json_output:
+        _emit_json({"ok": True, **summary})
+    else:
+        print(
+            f"Created encrypted backup: {summary['output']} "
+            f"({summary['file_count']} files, {summary['bytes']} bytes, sha256={summary['sha256']})"
+        )
+    return 0
+
+
+def _cmd_verify_backup(args: argparse.Namespace, _vault_dir: Path, _passphrase: str) -> int:
+    archive_path = Path(args.archive)
+    try:
+        summary = verify_encrypted_backup(archive_path)
+    except (VaultIntegrityError, VaultError, CryptoError) as exc:
+        if args.json_output:
+            _emit_json({"ok": False, "errors": [str(exc)]})
+        else:
+            sys.stderr.write(f"Backup verification FAILED: {exc}\n")
+        return 1
+
+    if args.json_output:
+        _emit_json({**summary, "errors": []})
+    else:
+        print(f"Backup verification: OK ({summary['archive']})")
+        print(f"  Format version: {summary['format_version']}")
+        print(f"  Files verified: {summary['file_count']} ({summary['total_bytes']} bytes)")
+        print(f"  Archive SHA-256: {summary['archive_sha256']}")
+    return 0
+
+
 def _cmd_export(args: argparse.Namespace, vault_dir: Path, passphrase: str) -> int:
     with VaultStore.open_vault(vault_dir, passphrase) as store:
         csv_text = store.export_ledger_csv()
@@ -808,9 +876,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     as_json = bool(getattr(args, "json_output", False))
     try:
         vault_dir = _resolve_vault_dir(args.vault)
-        passphrase = _acquire_passphrase(
-            passphrase_env=args.passphrase_env,
-            passphrase_stdin=bool(args.passphrase_stdin),
+        requires_passphrase = bool(getattr(args, "requires_passphrase", True))
+        passphrase = (
+            _acquire_passphrase(
+                passphrase_env=args.passphrase_env,
+                passphrase_stdin=bool(args.passphrase_stdin),
+            )
+            if requires_passphrase
+            else ""
         )
         handler: Callable[[argparse.Namespace, Path, str], int] = args.handler
         return handler(args, vault_dir, passphrase)

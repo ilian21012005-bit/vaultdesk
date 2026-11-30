@@ -623,3 +623,64 @@ def test_ingest_rejects_oversized_file_before_reading_and_batches_transactions(
     with VaultStore.open_vault(vault_env, TEST_PASSPHRASE) as store:
         assert store.generation == 3
         assert len(store.list_ledger()) == 5
+
+
+def test_backup_and_verify_backup_cli(
+    vault_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--vault", str(vault_env), "init", "--fast-kdf"]) == 0
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "--vault",
+                str(vault_env),
+                "ingest",
+                str(FIXTURES_DIR / "xss_note.md"),
+                "--tag",
+                "notes",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Backup and verify-backup work even without passphrase in env
+    monkeypatch.delenv("VAULTDESK_PASSPHRASE", raising=False)
+    backup_file = tmp_path / "portable-backup.tar.gz"
+
+    rc_bak, bak_res = _run_json(
+        ["--vault", str(vault_env), "--json", "backup", "--output", str(backup_file)],
+        capsys,
+    )
+    assert rc_bak == 0
+    assert bak_res["ok"] is True
+    assert bak_res["output"] == str(backup_file)
+    assert int(bak_res["file_count"]) >= 4
+    assert backup_file.is_file()
+
+    rc_ver, ver_res = _run_json(
+        ["--json", "verify-backup", str(backup_file)],
+        capsys,
+    )
+    assert rc_ver == 0
+    assert ver_res["ok"] is True
+    assert ver_res["archive_sha256"] == bak_res["sha256"]
+    assert ver_res["errors"] == []
+
+    # Plaintext CLI output mode also works
+    rc_plain = main(["verify-backup", str(backup_file)])
+    plain_out = capsys.readouterr().out
+    assert rc_plain == 0
+    assert "Backup verification: OK" in plain_out
+
+    # Corrupted archive fails cleanly with exit code 1
+    bad_archive = tmp_path / "corrupted.tar.gz"
+    bad_archive.write_bytes(b"not-a-valid-tar-gz")
+    rc_bad, bad_res = _run_json(["--json", "verify-backup", str(bad_archive)], capsys)
+    assert rc_bad == 1
+    assert bad_res["ok"] is False
+    assert len(bad_res["errors"]) == 1

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vaultdesk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first, zero-daemon encrypted personal document vault & financial/deadline tracker"
 readme = "README.md"
 license = "MIT"
@@ -39,6 +39,11 @@ dev = [
 
 [project.scripts]
 vaultdesk = "vaultdesk.cli.main:main"
+
+[project.urls]
+Homepage = "https://github.com/ilian21012005-bit/vaultdesk"
+Repository = "https://github.com/ilian21012005-bit/vaultdesk"
+Issues = "https://github.com/ilian21012005-bit/vaultdesk/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vaultdesk"]

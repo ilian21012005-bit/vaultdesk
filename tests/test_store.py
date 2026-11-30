@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
 import sqlite3
 import stat
+import struct
+import tarfile
 import threading
 from datetime import date
 from pathlib import Path
@@ -16,16 +19,21 @@ from typing import cast
 import pytest
 
 import vaultdesk.store.vault as vault_mod
-from vaultdesk.crypto import KdfParams, KeyManifest, unlock_key_manifest
+from vaultdesk.cli.main import main as cli_main
+from vaultdesk.crypto import SEAL_MAGIC, KdfParams, KeyManifest, unlock_key_manifest
 from vaultdesk.store import (
+    BACKUP_MANIFEST_FILENAME,
     MAX_ABS_AMOUNT_CENTS,
+    DocumentNotFoundError,
     DuplicateDocumentError,
     VaultError,
     VaultIntegrityError,
     VaultLockError,
     VaultStore,
     append_audit_entry,
+    create_encrypted_backup,
     hash_audit_payload,
+    verify_encrypted_backup,
 )
 
 _FAST_KDF = KdfParams.fast_for_tests()
@@ -770,3 +778,556 @@ def test_commit_snapshot_failure_rolls_back_in_memory_db(
         assert store.generation == gen_before + 1
         assert len(store.list_documents()) == 2
         assert store.verify().ok is True
+
+
+def test_update_document_metadata_syncs_fts5_and_validates(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        doc = store.add_document(
+            raw_bytes=b"invoice-bytes",
+            filename="old_invoice.pdf",
+            mime_type="application/pdf",
+            extracted_text="Facture eau potable 2026",
+            tags=("draft", "eau"),
+        )
+        gen_before = store.generation
+
+        updated = store.update_document_metadata(
+            doc.id,
+            title="Facture Veolia Novembre 2026.pdf",
+            tags=("eau", "  factures   2026  ", "eau", "urgent"),
+        )
+        assert updated.id == doc.id
+        assert updated.filename == "Facture Veolia Novembre 2026.pdf"
+        assert updated.tags == ("eau", "factures 2026", "urgent")
+        assert store.generation == gen_before + 1
+
+        # Old filename/tag no longer matches; new title/tag matches in FTS5.
+        assert store.search_documents("old_invoice") == []
+        assert store.search_documents("draft") == []
+        hits_title = store.search_documents("Veolia")
+        assert [h.document.id for h in hits_title] == [doc.id]
+        hits_tag = store.search_documents("urgent")
+        assert [h.document.id for h in hits_tag] == [doc.id]
+
+        # Validation failures do not mutate store.
+        with pytest.raises(DocumentNotFoundError):
+            store.update_document_metadata(99999, title="Valid.pdf")
+        for bad_title in ("", "   ", "a" * 201, "../escape.pdf", "bad/slash.pdf"):
+            with pytest.raises(ValueError):
+                store.update_document_metadata(doc.id, title=bad_title)
+        with pytest.raises(ValueError, match="At most 20 tags"):
+            store.update_document_metadata(doc.id, tags=[f"tag{i}" for i in range(21)])
+        with pytest.raises(ValueError, match="40 characters"):
+            store.update_document_metadata(doc.id, tags=["x" * 41])
+        with pytest.raises(ValueError, match="At least one"):
+            store.update_document_metadata(doc.id)
+
+        assert store.verify().ok is True
+
+
+def _repack_tar_gz(src_archive: Path, dst_archive: Path, mutator) -> None:
+    with tarfile.open(src_archive, "r:gz") as src_tf:
+        members: list[tuple[tarfile.TarInfo, bytes]] = []
+        for member in src_tf.getmembers():
+            extracted = src_tf.extractfile(member)
+            data = extracted.read() if extracted is not None else b""
+            members.append((member, data))
+    mutated = mutator(members)
+    with tarfile.open(dst_archive, "w:gz") as dst_tf:
+        for info, data in mutated:
+            if info.isreg():
+                info.size = len(data)
+                dst_tf.addfile(info, io.BytesIO(data))
+            else:
+                dst_tf.addfile(info)
+
+
+def test_encrypted_backup_zero_plaintext_and_verification(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    secret_raw = b"BACKUP_SECRET_DOC_BYTES_918273"
+    secret_text = "BACKUP_SECRET_TEXT_445566"
+    secret_name = "confidentiel_backup_2026.pdf"
+    secret_payee = "SECRET_BACKUP_PAYEE_7788"
+
+    with _init_fast(vault_dir) as store:
+        store.add_document(
+            raw_bytes=secret_raw,
+            filename=secret_name,
+            mime_type="application/pdf",
+            extracted_text=secret_text,
+            tags=("backup-tag",),
+        )
+        store.add_ledger_entry("2026-11-01", secret_payee, -5000, "EUR", category="tests")
+
+    # Add decoy temp/wal/shm files to ensure backup strictly ignores them.
+    (vault_dir / "vault.db.wal").write_bytes(b"WAL_JUNK")
+    (vault_dir / "vault.db.shm").write_bytes(b"SHM_JUNK")
+    (vault_dir / "blobs" / "temp.tmp").write_bytes(b"TEMP_JUNK")
+
+    backup_path = tmp_path / "backups" / "vault.tar.gz"
+    summary = create_encrypted_backup(vault_dir, backup_path)
+    assert summary["output"] == str(backup_path)
+    assert summary["file_count"] >= 4
+    assert summary["bytes"] == backup_path.stat().st_size
+    assert len(summary["sha256"]) == 64
+    assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
+
+    verify_res = verify_encrypted_backup(backup_path)
+    assert verify_res["ok"] is True
+    assert verify_res["file_count"] == summary["file_count"]
+    assert verify_res["archive_sha256"] == summary["sha256"]
+
+    # Zero-plaintext check inside every decompressed member of the backup archive.
+    needles = [
+        secret_raw,
+        secret_text.encode("utf-8"),
+        secret_name.encode("utf-8"),
+        secret_payee.encode("utf-8"),
+        b"SQLite format 3",
+        b"WAL_JUNK",
+        b"SHM_JUNK",
+        b"TEMP_JUNK",
+    ]
+    with tarfile.open(backup_path, "r:gz") as tf:
+        names = tf.getnames()
+        assert BACKUP_MANIFEST_FILENAME in names
+        assert "vault.key.json" in names
+        assert "vault.lock" not in names
+        assert all(not n.endswith((".wal", ".shm", ".tmp")) for n in names)
+        for member in tf.getmembers():
+            stream = tf.extractfile(member)
+            assert stream is not None
+            raw_member = stream.read()
+            for needle in needles:
+                assert needle not in raw_member
+
+    # Symlink vault_dir or output symlink rejected.
+    symlink_vault = tmp_path / "vault-link"
+    symlink_vault.symlink_to(vault_dir)
+    with pytest.raises(VaultError, match="symlink"):
+        create_encrypted_backup(symlink_vault, tmp_path / "out.tar.gz")
+
+    symlink_out = tmp_path / "out-link.tar.gz"
+    symlink_out.symlink_to(tmp_path / "target.tar.gz")
+    with pytest.raises(VaultError, match="symlink"):
+        create_encrypted_backup(vault_dir, symlink_out)
+
+
+def test_verify_encrypted_backup_rejects_hostile_and_tampered_archives(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        store.add_document(b"hello-world", "note.txt", "text/plain", "hello world")
+
+    good = tmp_path / "good.tar.gz"
+    create_encrypted_backup(vault_dir, good)
+
+    # 1. Path traversal (..)
+    bad_traversal = tmp_path / "traversal.tar.gz"
+
+    def _add_traversal(members: list[tuple[tarfile.TarInfo, bytes]]):
+        evil = tarfile.TarInfo(name="../evil.txt")
+        data = b"pwned"
+        evil.size = len(data)
+        return [*members, (evil, data)]
+
+    _repack_tar_gz(good, bad_traversal, _add_traversal)
+    with pytest.raises(VaultIntegrityError, match="traversal"):
+        verify_encrypted_backup(bad_traversal)
+
+    # 2. Absolute path
+    bad_abs = tmp_path / "abs.tar.gz"
+
+    def _add_abs(members: list[tuple[tarfile.TarInfo, bytes]]):
+        evil = tarfile.TarInfo(name="/etc/passwd")
+        data = b"root:x:0:0"
+        evil.size = len(data)
+        return [*members, (evil, data)]
+
+    _repack_tar_gz(good, bad_abs, _add_abs)
+    with pytest.raises(VaultIntegrityError, match="Absolute"):
+        verify_encrypted_backup(bad_abs)
+
+    # 3. Symlink member
+    bad_sym = tmp_path / "sym.tar.gz"
+
+    def _add_sym(members: list[tuple[tarfile.TarInfo, bytes]]):
+        evil = tarfile.TarInfo(name="evil-link")
+        evil.type = tarfile.SYMTYPE
+        evil.linkname = "/etc/passwd"
+        return [*members, (evil, b"")]
+
+    _repack_tar_gz(good, bad_sym, _add_sym)
+    with pytest.raises(VaultIntegrityError, match="Symlinks"):
+        verify_encrypted_backup(bad_sym)
+
+    # 4. Hardlink member
+    bad_lnk = tmp_path / "lnk.tar.gz"
+
+    def _add_lnk(members: list[tuple[tarfile.TarInfo, bytes]]):
+        evil = tarfile.TarInfo(name="evil-hardlink")
+        evil.type = tarfile.LNKTYPE
+        evil.linkname = "vault.key.json"
+        return [*members, (evil, b"")]
+
+    _repack_tar_gz(good, bad_lnk, _add_lnk)
+    with pytest.raises(VaultIntegrityError, match="hardlinks"):
+        verify_encrypted_backup(bad_lnk)
+
+    # 5. FIFO member
+    bad_fifo = tmp_path / "fifo.tar.gz"
+
+    def _add_fifo(members: list[tuple[tarfile.TarInfo, bytes]]):
+        evil = tarfile.TarInfo(name="evil-fifo")
+        evil.type = tarfile.FIFOTYPE
+        return [*members, (evil, b"")]
+
+    _repack_tar_gz(good, bad_fifo, _add_fifo)
+    with pytest.raises(VaultIntegrityError, match="FIFO"):
+        verify_encrypted_backup(bad_fifo)
+
+    # 6. Duplicate member
+    bad_dup = tmp_path / "dup.tar.gz"
+
+    def _add_dup(members: list[tuple[tarfile.TarInfo, bytes]]):
+        info, data = members[0]
+        dup_info = tarfile.TarInfo(name=info.name)
+        dup_info.size = len(data)
+        return [*members, (dup_info, data)]
+
+    _repack_tar_gz(good, bad_dup, _add_dup)
+    with pytest.raises(VaultIntegrityError, match="Duplicate"):
+        verify_encrypted_backup(bad_dup)
+
+    # 7. Missing manifest
+    bad_no_manifest = tmp_path / "no-manifest.tar.gz"
+    _repack_tar_gz(
+        good,
+        bad_no_manifest,
+        lambda ms: [(i, d) for i, d in ms if i.name != BACKUP_MANIFEST_FILENAME],
+    )
+    with pytest.raises(VaultIntegrityError, match=r"Missing backup-manifest\.json"):
+        verify_encrypted_backup(bad_no_manifest)
+
+    # 8. Unmanifested extra file
+    bad_extra = tmp_path / "extra.tar.gz"
+
+    def _add_extra(members: list[tuple[tarfile.TarInfo, bytes]]):
+        extra = tarfile.TarInfo(name="rogue.bin")
+        data = b"rogue"
+        extra.size = len(data)
+        return [*members, (extra, data)]
+
+    _repack_tar_gz(good, bad_extra, _add_extra)
+    with pytest.raises(VaultIntegrityError, match="unmanifested"):
+        verify_encrypted_backup(bad_extra)
+
+    # 9. Missing manifested file
+    bad_missing = tmp_path / "missing-file.tar.gz"
+    _repack_tar_gz(
+        good,
+        bad_missing,
+        lambda ms: [(i, d) for i, d in ms if i.name != "audit.jsonl"],
+    )
+    with pytest.raises(VaultIntegrityError, match="missing manifested"):
+        verify_encrypted_backup(bad_missing)
+
+    # 10. Tampered file contents (same byte length, wrong SHA-256)
+    bad_tamper = tmp_path / "tampered.tar.gz"
+
+    def _tamper_blob(members: list[tuple[tarfile.TarInfo, bytes]]):
+        out = []
+        for info, data in members:
+            if info.name.startswith("blobs/") and len(data) > 0:
+                flipped = bytes([data[0] ^ 0xFF]) + data[1:]
+                out.append((info, flipped))
+            else:
+                out.append((info, data))
+        return out
+
+    _repack_tar_gz(good, bad_tamper, _tamper_blob)
+    with pytest.raises(VaultIntegrityError, match="SHA-256 mismatch"):
+        verify_encrypted_backup(bad_tamper)
+
+    # 11. Malformed manifest JSON
+    bad_json = tmp_path / "bad-json.tar.gz"
+    _repack_tar_gz(
+        good,
+        bad_json,
+        lambda ms: [(i, b"{not-json" if i.name == BACKUP_MANIFEST_FILENAME else d) for i, d in ms],
+    )
+    with pytest.raises(VaultIntegrityError, match=r"Malformed backup-manifest\.json"):
+        verify_encrypted_backup(bad_json)
+
+    # 12. Manifest digest mismatch vs size check
+    bad_size = tmp_path / "bad-size.tar.gz"
+
+    def _tamper_manifest_size(members: list[tuple[tarfile.TarInfo, bytes]]):
+        out = []
+        for info, data in members:
+            if info.name == BACKUP_MANIFEST_FILENAME:
+                obj = json.loads(data.decode("utf-8"))
+                obj["files"]["audit.jsonl"]["size"] = 999999
+                raw = json.dumps(obj).encode("utf-8")
+                out.append((info, raw))
+            else:
+                out.append((info, data))
+        return out
+
+    _repack_tar_gz(good, bad_size, _tamper_manifest_size)
+    with pytest.raises(VaultIntegrityError, match="Size mismatch"):
+        verify_encrypted_backup(bad_size)
+
+    # Suppress unused hashlib warning if any
+    assert hashlib.sha256(b"").hexdigest()
+
+
+def test_title_and_tag_reject_control_and_bidi_chars(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        doc = store.add_document(
+            raw_bytes=b"control-test",
+            filename="safe.txt",
+            mime_type="text/plain",
+            extracted_text="hello",
+            tags=("initial",),
+        )
+
+        for bad in ("bad\x00title", "bad\x1b[31mtitle", "bad\u202etitle", "bad\x7ftitle"):
+            with pytest.raises(ValueError, match="control"):
+                store.update_document_metadata(doc.id, title=bad)
+            with pytest.raises(ValueError, match="control"):
+                store.update_document_metadata(doc.id, tags=[bad])
+            with pytest.raises(ValueError, match="control"):
+                store.add_document(
+                    b"other-" + bad.encode("utf-8"), "other.txt", "text/plain", "x", tags=[bad]
+                )
+
+        # Internal whitespace normalization still works cleanly for valid titles and tags
+        updated = store.update_document_metadata(
+            doc.id,
+            title="  Facture   EDF   2026.pdf  ",
+            tags=["  energie   verte  "],
+        )
+        assert updated.filename == "Facture EDF 2026.pdf"
+        assert updated.tags == ("energie verte",)
+
+
+def test_backup_lock_and_symlink_ancestor_hardening(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        store.add_document(b"locked-doc", "locked.txt", "text/plain", "locked content")
+
+        # While VaultStore holds vault.lock, backup with acquire_lock=True raises VaultLockError
+        with pytest.raises(VaultLockError):
+            create_encrypted_backup(vault_dir, tmp_path / "blocked.tar.gz")
+
+        # CLI backup fails cleanly with exit code 1 while vault is locked
+        rc = cli_main(
+            [
+                "--vault",
+                str(vault_dir),
+                "--json",
+                "backup",
+                "--output",
+                str(tmp_path / "cli-blocked.tar.gz"),
+            ]
+        )
+        assert rc == 1
+        err_payload = json.loads(capsys.readouterr().out)
+        assert err_payload["ok"] is False
+        assert "locked" in err_payload["error"].lower()
+
+        # In-process caller holding lock can explicitly pass acquire_lock=False
+        unlocked_bak = tmp_path / "inproc.tar.gz"
+        res = create_encrypted_backup(vault_dir, unlocked_bak, acquire_lock=False)
+        assert res["file_count"] >= 3
+        assert verify_encrypted_backup(unlocked_bak)["ok"] is True
+
+    # Symlinked ancestor (both existing and dangling) must be rejected before mkdir
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_dir)
+    with pytest.raises(VaultError, match="symlink"):
+        create_encrypted_backup(vault_dir, sym_parent / "nested" / "backup.tar.gz")
+
+    dangling_parent = tmp_path / "dangling_parent"
+    dangling_parent.symlink_to(tmp_path / "nonexistent_target")
+    with pytest.raises(VaultError, match="symlink"):
+        create_encrypted_backup(vault_dir, dangling_parent / "nested" / "backup.tar.gz")
+
+
+def test_verify_encrypted_backup_hardening_regressions(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        store.add_document(b"hello-world", "note.txt", "text/plain", "hello world")
+
+    good = tmp_path / "good.tar.gz"
+    create_encrypted_backup(vault_dir, good)
+
+    def _repack_with_manifest_update(
+        dst_archive: Path,
+        transform_members,
+    ) -> None:
+        with tarfile.open(good, "r:gz") as src_tf:
+            raw_members: list[tuple[tarfile.TarInfo, bytes]] = []
+            for m in src_tf.getmembers():
+                f = src_tf.extractfile(m)
+                raw_members.append((m, f.read() if f is not None else b""))
+        updated_members = transform_members(raw_members)
+        with tarfile.open(dst_archive, "w:gz") as dst_tf:
+            for info, data in updated_members:
+                info.size = len(data)
+                dst_tf.addfile(info, io.BytesIO(data))
+
+    # 1. Oversized vault.key.json (> 1 MiB) rejected without buffering unbounded data
+    oversized_key_arc = tmp_path / "oversized-key.tar.gz"
+
+    def _make_oversized_key(members):
+        huge_key = b"{" + b" " * (1024 * 1024 + 64) + b"}"
+        huge_sha = hashlib.sha256(huge_key).hexdigest()
+        out = []
+        for info, data in members:
+            if info.name == "vault.key.json":
+                out.append((info, huge_key))
+            elif info.name == BACKUP_MANIFEST_FILENAME:
+                obj = json.loads(data.decode("utf-8"))
+                obj["files"]["vault.key.json"] = {"sha256": huge_sha, "size": len(huge_key)}
+                out.append((info, json.dumps(obj).encode("utf-8")))
+            else:
+                out.append((info, data))
+        return out
+
+    _repack_with_manifest_update(oversized_key_arc, _make_oversized_key)
+    with pytest.raises(VaultIntegrityError, match="maximum allowed size"):
+        verify_encrypted_backup(oversized_key_arc)
+
+    # 2. Truncated sealed snapshot (< SEAL_MAGIC + 12 + 16) rejected
+    trunc_snap_arc = tmp_path / "trunc-snap.tar.gz"
+
+    def _make_trunc_snap(members):
+        snap_name = next(i.name for i, _ in members if i.name.startswith("vault.0"))
+        hdr = json.dumps(
+            {
+                "version": 1,
+                "generation": int(snap_name.split(".")[1]),
+                "audit_seq": 0,
+                "audit_head_mac": "0" * 64,
+                "db_sha256": "a" * 64,
+            }
+        ).encode("utf-8")
+        trunc_snap = struct.pack(">I", len(hdr)) + hdr + SEAL_MAGIC + b"short"
+        snap_sha = hashlib.sha256(trunc_snap).hexdigest()
+        out = []
+        for info, data in members:
+            if info.name == snap_name:
+                out.append((info, trunc_snap))
+            elif info.name == BACKUP_MANIFEST_FILENAME:
+                obj = json.loads(data.decode("utf-8"))
+                obj["files"][snap_name] = {"sha256": snap_sha, "size": len(trunc_snap)}
+                out.append((info, json.dumps(obj).encode("utf-8")))
+            else:
+                out.append((info, data))
+        return out
+
+    _repack_with_manifest_update(trunc_snap_arc, _make_trunc_snap)
+    with pytest.raises(VaultIntegrityError, match="truncated"):
+        verify_encrypted_backup(trunc_snap_arc)
+
+    # 2b. Oversized snapshot header length (> 64 KiB) rejected before allocation
+    huge_hdr_arc = tmp_path / "huge-snap-hdr.tar.gz"
+
+    def _make_huge_snap_hdr(members):
+        snap_name = next(i.name for i, _ in members if i.name.startswith("vault.0"))
+        bad_snap = struct.pack(">I", 2 * 1024 * 1024) + SEAL_MAGIC + b"x" * 64
+        snap_sha = hashlib.sha256(bad_snap).hexdigest()
+        out = []
+        for info, data in members:
+            if info.name == snap_name:
+                out.append((info, bad_snap))
+            elif info.name == BACKUP_MANIFEST_FILENAME:
+                obj = json.loads(data.decode("utf-8"))
+                obj["files"][snap_name] = {"sha256": snap_sha, "size": len(bad_snap)}
+                out.append((info, json.dumps(obj).encode("utf-8")))
+            else:
+                out.append((info, data))
+        return out
+
+    _repack_with_manifest_update(huge_hdr_arc, _make_huge_snap_hdr)
+    with pytest.raises(VaultIntegrityError, match="invalid header length"):
+        verify_encrypted_backup(huge_hdr_arc)
+
+    # 3. Invalid snapshot header fields (wrong generation / bad version / non-hex mac)
+    bad_snap_hdr_arc = tmp_path / "bad-snap-hdr.tar.gz"
+
+    def _make_bad_snap_hdr(members):
+        snap_name = next(i.name for i, _ in members if i.name.startswith("vault.0"))
+        hdr = json.dumps(
+            {
+                "version": 1,
+                "generation": 999999,
+                "audit_seq": 0,
+                "audit_head_mac": "0" * 64,
+                "db_sha256": "a" * 64,
+            }
+        ).encode("utf-8")
+        bad_snap = struct.pack(">I", len(hdr)) + hdr + SEAL_MAGIC + b"x" * 32
+        snap_sha = hashlib.sha256(bad_snap).hexdigest()
+        out = []
+        for info, data in members:
+            if info.name == snap_name:
+                out.append((info, bad_snap))
+            elif info.name == BACKUP_MANIFEST_FILENAME:
+                obj = json.loads(data.decode("utf-8"))
+                obj["files"][snap_name] = {"sha256": snap_sha, "size": len(bad_snap)}
+                out.append((info, json.dumps(obj).encode("utf-8")))
+            else:
+                out.append((info, data))
+        return out
+
+    _repack_with_manifest_update(bad_snap_hdr_arc, _make_bad_snap_hdr)
+    with pytest.raises(VaultIntegrityError, match="generation mismatch"):
+        verify_encrypted_backup(bad_snap_hdr_arc)
+
+    # 4. Manifested arbitrary extra file (evil.sh) rejected
+    evil_manifest_arc = tmp_path / "evil-manifest.tar.gz"
+
+    def _make_evil_manifest(members):
+        evil_data = b"#!/bin/sh\necho pwned\n"
+        evil_info = tarfile.TarInfo(name="evil.sh")
+        evil_info.size = len(evil_data)
+        out = []
+        for info, data in members:
+            if info.name == BACKUP_MANIFEST_FILENAME:
+                obj = json.loads(data.decode("utf-8"))
+                obj["files"]["evil.sh"] = {
+                    "sha256": hashlib.sha256(evil_data).hexdigest(),
+                    "size": len(evil_data),
+                }
+                obj["file_count"] = len(obj["files"])
+                out.append((info, json.dumps(obj).encode("utf-8")))
+            else:
+                out.append((info, data))
+        out.append((evil_info, evil_data))
+        return out
+
+    _repack_with_manifest_update(evil_manifest_arc, _make_evil_manifest)
+    with pytest.raises(VaultIntegrityError, match="Forbidden manifest file path"):
+        verify_encrypted_backup(evil_manifest_arc)
+
+    # 5. Non-canonical tar member paths rejected (trailing slash, dot segment, double slash)
+    for bad_member_name in ("vault.key.json/", "blobs/.", f"blobs//{'a' * 64}.blob"):
+        bad_canon_arc = tmp_path / "bad-canon.tar.gz"
+
+        def _make_non_canon(members, bad_name: str = bad_member_name):
+            evil = tarfile.TarInfo(name=bad_name)
+            data = b"junk"
+            evil.size = len(data)
+            return [*members, (evil, data)]
+
+        _repack_with_manifest_update(bad_canon_arc, _make_non_canon)
+        with pytest.raises(VaultIntegrityError):
+            verify_encrypted_backup(bad_canon_arc)

@@ -11,6 +11,8 @@
     activeTag: "",
     selectedDocId: null,
     selectedDocFilename: "",
+    previewRequestSeq: 0,
+    docsRequestSeq: 0,
     includeDoneDeadlines: false,
     searchTimer: null,
     pendingUploadFile: null,
@@ -21,7 +23,11 @@
   const els = {
     statusPill: document.getElementById("vault-status-pill"),
     btnTheme: document.getElementById("btn-theme"),
+    btnShortcuts: document.getElementById("btn-shortcuts"),
     btnVerify: document.getElementById("btn-verify"),
+    btnExportCsv: document.getElementById("btn-export-csv"),
+    btnExportBackup: document.getElementById("btn-export-backup"),
+    btnExportIcs: document.getElementById("btn-export-ics"),
     btnLock: document.getElementById("btn-lock"),
     kpiDocuments: document.getElementById("kpi-documents"),
     kpiGeneration: document.getElementById("kpi-generation"),
@@ -47,11 +53,16 @@
     btnUpload: document.getElementById("btn-upload"),
     documentsState: document.getElementById("documents-state"),
     documentsList: document.getElementById("documents-list"),
+    previewPanel: document.getElementById("doc-preview-panel"),
     previewTitle: document.getElementById("preview-title"),
     btnClosePreview: document.getElementById("btn-close-preview"),
     previewEmpty: document.getElementById("preview-empty"),
     previewContent: document.getElementById("preview-content"),
     previewMeta: document.getElementById("preview-meta"),
+    previewEditForm: document.getElementById("preview-edit-form"),
+    previewEditTitle: document.getElementById("preview-edit-title"),
+    previewEditTags: document.getElementById("preview-edit-tags"),
+    btnPreviewSave: document.getElementById("btn-preview-save"),
     previewDownload: document.getElementById("preview-download"),
     previewDelete: document.getElementById("preview-delete"),
     previewDeadlines: document.getElementById("preview-deadlines"),
@@ -77,6 +88,8 @@
     confirmDialogMessage: document.getElementById("confirm-dialog-message"),
     confirmDialogCancel: document.getElementById("confirm-dialog-cancel"),
     confirmDialogConfirm: document.getElementById("confirm-dialog-confirm"),
+    shortcutsDialog: document.getElementById("shortcuts-dialog"),
+    shortcutsDialogClose: document.getElementById("shortcuts-dialog-close"),
     toastRegion: document.getElementById("toast-region"),
   };
 
@@ -314,6 +327,11 @@
   }
 
   function renderTagChips(tags) {
+    const clearedStaleTag = Boolean(state.activeTag && !tags.includes(state.activeTag));
+    if (clearedStaleTag) {
+      state.activeTag = "";
+    }
+
     const nodes = [];
     const allChip = el("button", `chip${state.activeTag === "" ? " is-active" : ""}`, "Tous");
     allChip.type = "button";
@@ -336,9 +354,13 @@
     }
 
     els.tagChips.replaceChildren(...nodes);
+    if (clearedStaleTag) {
+      loadDocuments();
+    }
   }
 
   async function loadDocuments() {
+    const seq = ++state.docsRequestSeq;
     setBanner(els.documentsState, "Chargement des documents…");
     const params = new URLSearchParams();
     if (state.query) {
@@ -353,9 +375,15 @@
 
     try {
       const data = await apiFetch(url);
+      if (seq !== state.docsRequestSeq) {
+        return;
+      }
       setBanner(els.documentsState, "");
       renderDocumentList(data.documents || []);
     } catch (err) {
+      if (seq !== state.docsRequestSeq) {
+        return;
+      }
       setBanner(els.documentsState, err.message, true);
       els.documentsList.replaceChildren();
     }
@@ -421,8 +449,12 @@
   }
 
   async function openDocumentPreview(docId) {
+    const seq = ++state.previewRequestSeq;
     try {
       const doc = await apiFetch(`/api/documents/${docId}`);
+      if (seq !== state.previewRequestSeq) {
+        return;
+      }
       state.selectedDocId = docId;
       for (const item of els.documentsList.querySelectorAll(".doc-item")) {
         item.classList.toggle("is-selected", item.dataset.docId === String(docId));
@@ -448,6 +480,12 @@
       }
       els.previewMeta.replaceChildren(...metaNodes);
 
+      if (els.previewEditTitle) {
+        els.previewEditTitle.value = doc.filename || "";
+      }
+      if (els.previewEditTags) {
+        els.previewEditTags.value = (doc.tags || []).join(", ");
+      }
       els.previewDownload.setAttribute("href", `/api/documents/${doc.id}/download`);
       els.previewDelete.dataset.docId = String(doc.id);
       els.previewDelete.dataset.docFilename = doc.filename;
@@ -469,11 +507,35 @@
 
       els.previewText.textContent = doc.extracted_text || "(Aucun texte extrait)";
     } catch (err) {
+      if (seq !== state.previewRequestSeq) {
+        return;
+      }
+      closeDocumentPreview();
       showToast(err.message, "error");
     }
   }
 
   function closeDocumentPreview() {
+    state.previewRequestSeq += 1;
+    const prevDocId = state.selectedDocId;
+    const activeEl = document.activeElement;
+    if (els.previewPanel && activeEl && els.previewPanel.contains(activeEl)) {
+      let targetFocus = null;
+      if (prevDocId !== null) {
+        for (const item of els.documentsList.querySelectorAll(".doc-item")) {
+          if (item.dataset.docId === String(prevDocId)) {
+            targetFocus = item;
+            break;
+          }
+        }
+      }
+      if (targetFocus && targetFocus.isConnected && typeof targetFocus.focus === "function") {
+        targetFocus.focus();
+      } else if (els.searchInput && typeof els.searchInput.focus === "function") {
+        els.searchInput.focus();
+      }
+    }
+
     state.selectedDocId = null;
     state.selectedDocFilename = "";
     els.previewTitle.textContent = "Aperçu du document";
@@ -481,6 +543,17 @@
     els.previewContent.hidden = true;
     els.previewEmpty.hidden = false;
     els.previewText.textContent = "";
+    els.previewMeta.replaceChildren();
+    els.previewDeadlines.replaceChildren();
+    els.previewDownload.setAttribute("href", "#");
+    delete els.previewDelete.dataset.docId;
+    delete els.previewDelete.dataset.docFilename;
+    if (els.previewEditTitle) {
+      els.previewEditTitle.value = "";
+    }
+    if (els.previewEditTags) {
+      els.previewEditTags.value = "";
+    }
     for (const item of els.documentsList.querySelectorAll(".doc-item")) {
       item.classList.remove("is-selected");
     }
@@ -808,20 +881,96 @@
       els.searchInput.focus();
     });
 
-    document.addEventListener("keydown", (event) => {
-      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) {
+    let shortcutsReturnFocus = null;
+
+    function openShortcutsDialog() {
+      const dialog = els.shortcutsDialog;
+      if (!dialog || typeof dialog.showModal !== "function" || dialog.open) {
         return;
       }
       if (els.confirmDialog && els.confirmDialog.open) {
         return;
       }
-      const tag = document.activeElement ? document.activeElement.tagName : "";
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      shortcutsReturnFocus = document.activeElement;
+      dialog.showModal();
+      if (els.shortcutsDialogClose) {
+        els.shortcutsDialogClose.focus();
+      }
+    }
+
+    function closeShortcutsDialog() {
+      const dialog = els.shortcutsDialog;
+      if (!dialog) {
         return;
       }
-      event.preventDefault();
-      switchTab("documents");
-      els.searchInput.focus();
+      if (dialog.open) {
+        dialog.close();
+      }
+      if (
+        shortcutsReturnFocus &&
+        shortcutsReturnFocus.isConnected &&
+        typeof shortcutsReturnFocus.focus === "function"
+      ) {
+        shortcutsReturnFocus.focus();
+      }
+      shortcutsReturnFocus = null;
+    }
+
+    if (els.btnShortcuts) {
+      els.btnShortcuts.addEventListener("click", openShortcutsDialog);
+    }
+    if (els.shortcutsDialogClose) {
+      els.shortcutsDialogClose.addEventListener("click", closeShortcutsDialog);
+    }
+    if (els.shortcutsDialog) {
+      els.shortcutsDialog.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        closeShortcutsDialog();
+      });
+      els.shortcutsDialog.addEventListener("click", (event) => {
+        if (event.target === els.shortcutsDialog) {
+          closeShortcutsDialog();
+        }
+      });
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+      const confirmOpen = Boolean(els.confirmDialog && els.confirmDialog.open);
+      const shortcutsOpen = Boolean(els.shortcutsDialog && els.shortcutsDialog.open);
+
+      if (event.key === "Escape") {
+        if (!confirmOpen && !shortcutsOpen && state.selectedDocId !== null) {
+          closeDocumentPreview();
+        }
+        return;
+      }
+
+      if (confirmOpen || shortcutsOpen) {
+        return;
+      }
+
+      const active = document.activeElement;
+      const tag = active ? active.tagName : "";
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        (active && active.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (event.key === "/") {
+        event.preventDefault();
+        switchTab("documents");
+        els.searchInput.focus();
+      } else if (event.key === "?") {
+        event.preventDefault();
+        openShortcutsDialog();
+      }
     });
 
     els.uploadFile.addEventListener("change", () => {
@@ -863,6 +1012,40 @@
     });
 
     els.btnClosePreview.addEventListener("click", closeDocumentPreview);
+
+    if (els.previewEditForm) {
+      els.previewEditForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const docId = state.selectedDocId;
+        if (!docId) {
+          return;
+        }
+        const title = els.previewEditTitle.value.trim();
+        const tags = els.previewEditTags.value
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean);
+
+        els.btnPreviewSave.disabled = true;
+        try {
+          await apiFetch(`/api/documents/${docId}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title, tags }),
+          });
+          showToast("Métadonnées du document enregistrées.");
+          const tasks = [loadOverview(), loadDocuments()];
+          if (state.selectedDocId === docId) {
+            tasks.push(openDocumentPreview(docId));
+          }
+          await Promise.all(tasks);
+        } catch (err) {
+          showToast(err.message, "error");
+        } finally {
+          els.btnPreviewSave.disabled = false;
+        }
+      });
+    }
 
     els.previewDelete.addEventListener("click", async () => {
       const docId = Number(els.previewDelete.dataset.docId);
@@ -955,6 +1138,85 @@
     });
   }
 
+  async function downloadAuthenticatedAsset(url, fallbackFilename, triggerEl) {
+    if (!url || url === "#") {
+      return;
+    }
+    if (triggerEl) {
+      triggerEl.setAttribute("aria-busy", "true");
+    }
+    try {
+      const response = await window.fetch(url, {
+        method: "GET",
+        credentials: "same-origin",
+      });
+      if (response.status === 401) {
+        showToast("Session verrouillée. Veuillez déverrouiller le coffre.", "error");
+        window.setTimeout(() => {
+          window.location.replace("/");
+        }, 400);
+        return;
+      }
+      if (!response.ok) {
+        let msg = `Erreur HTTP ${response.status}`;
+        const contentType = response.headers.get("content-type") || "";
+        if (contentType.includes("application/json")) {
+          const data = await response.json();
+          if (data && data.error) {
+            msg = data.error;
+          }
+        }
+        throw new Error(msg);
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("content-disposition") || "";
+      const match = disposition.match(/filename="([^"]+)"/);
+      const filename = match ? match[1] : fallbackFilename;
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      link.hidden = true;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => {
+        URL.revokeObjectURL(blobUrl);
+      }, 1000);
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      if (triggerEl) {
+        triggerEl.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  function bindExportLinks() {
+    const staticExports = [
+      [els.btnExportBackup, "vaultdesk-backup.tar.gz"],
+      [els.btnExportCsv, "vaultdesk-ledger.csv"],
+      [els.btnExportIcs, "vaultdesk-deadlines.ics"],
+    ];
+    for (const [anchor, fallbackName] of staticExports) {
+      if (!anchor) {
+        continue;
+      }
+      anchor.addEventListener("click", (event) => {
+        event.preventDefault();
+        downloadAuthenticatedAsset(anchor.getAttribute("href"), fallbackName, anchor);
+      });
+    }
+    if (els.previewDownload) {
+      els.previewDownload.addEventListener("click", (event) => {
+        event.preventDefault();
+        const href = els.previewDownload.getAttribute("href");
+        const fallback = state.selectedDocFilename || "document.bin";
+        downloadAuthenticatedAsset(href, fallback, els.previewDownload);
+      });
+    }
+  }
+
   function init() {
     applyTheme(readStoredTheme(), false);
     const today = new Date().toISOString().slice(0, 10);
@@ -962,6 +1224,7 @@
       els.ledgerDate.value = today;
     }
     bindEvents();
+    bindExportLinks();
     loadOverview();
     loadDocuments();
   }
