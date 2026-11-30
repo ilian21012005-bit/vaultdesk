@@ -79,6 +79,7 @@ class WebAuthState:
     session_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     csrf_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     launch_used: bool = False
+    locked: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def consume_launch_token(self, candidate: str | None) -> bool:
@@ -86,7 +87,7 @@ class WebAuthState:
         if not isinstance(candidate, str) or not candidate:
             return False
         with self._lock:
-            if self.launch_used:
+            if self.locked or self.launch_used:
                 return False
             if not hmac.compare_digest(candidate, self.launch_token):
                 return False
@@ -97,10 +98,24 @@ class WebAuthState:
         """Constant-time verification of the HttpOnly session cookie."""
         if not isinstance(candidate, str) or not candidate:
             return False
-        return hmac.compare_digest(candidate, self.session_token)
+        with self._lock:
+            if self.locked:
+                return False
+            return hmac.compare_digest(candidate, self.session_token)
 
     def verify_csrf_token(self, candidate: str | None) -> bool:
         """Constant-time verification of the server-RAM CSRF token."""
         if not isinstance(candidate, str) or not candidate:
             return False
-        return hmac.compare_digest(candidate, self.csrf_token)
+        with self._lock:
+            if self.locked:
+                return False
+            return hmac.compare_digest(candidate, self.csrf_token)
+
+    def lock_session(self) -> None:
+        """Invalidate the active session cookie and CSRF token in server RAM."""
+        with self._lock:
+            self.locked = True
+            self.launch_used = True
+            self.session_token = secrets.token_urlsafe(32)
+            self.csrf_token = secrets.token_urlsafe(32)

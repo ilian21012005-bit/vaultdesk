@@ -1,6 +1,7 @@
 "use strict";
 
 (() => {
+  const THEME_STORAGE_KEY = "vaultdesk-theme";
   const csrfMeta = document.querySelector('meta[name="csrf-token"]');
   const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
 
@@ -9,13 +10,19 @@
     query: "",
     activeTag: "",
     selectedDocId: null,
+    selectedDocFilename: "",
     includeDoneDeadlines: false,
     searchTimer: null,
+    pendingUploadFile: null,
+    dragDepth: 0,
+    theme: "dark",
   };
 
   const els = {
     statusPill: document.getElementById("vault-status-pill"),
+    btnTheme: document.getElementById("btn-theme"),
     btnVerify: document.getElementById("btn-verify"),
+    btnLock: document.getElementById("btn-lock"),
     kpiDocuments: document.getElementById("kpi-documents"),
     kpiGeneration: document.getElementById("kpi-generation"),
     kpiDeadlines: document.getElementById("kpi-deadlines"),
@@ -32,8 +39,10 @@
     btnClearSearch: document.getElementById("btn-clear-search"),
     tagChips: document.getElementById("tag-chips"),
     uploadForm: document.getElementById("upload-form"),
+    uploadDropzone: document.getElementById("upload-dropzone"),
     uploadFile: document.getElementById("upload-file"),
     uploadFileLabel: document.getElementById("upload-file-label"),
+    uploadFileMeta: document.getElementById("upload-file-meta"),
     uploadTags: document.getElementById("upload-tags"),
     btnUpload: document.getElementById("btn-upload"),
     documentsState: document.getElementById("documents-state"),
@@ -51,6 +60,8 @@
     deadlinesState: document.getElementById("deadlines-state"),
     deadlinesList: document.getElementById("deadlines-list"),
     ledgerTotalsBar: document.getElementById("ledger-totals-bar"),
+    ledgerCurrencyTotals: document.getElementById("ledger-currency-totals"),
+    ledgerCategoriesList: document.getElementById("ledger-categories-list"),
     ledgerForm: document.getElementById("ledger-form"),
     ledgerDate: document.getElementById("ledger-date"),
     ledgerPayee: document.getElementById("ledger-payee"),
@@ -61,6 +72,11 @@
     btnLedgerSubmit: document.getElementById("btn-ledger-submit"),
     ledgerState: document.getElementById("ledger-state"),
     ledgerTbody: document.getElementById("ledger-tbody"),
+    confirmDialog: document.getElementById("confirm-dialog"),
+    confirmDialogTitle: document.getElementById("confirm-dialog-title"),
+    confirmDialogMessage: document.getElementById("confirm-dialog-message"),
+    confirmDialogCancel: document.getElementById("confirm-dialog-cancel"),
+    confirmDialogConfirm: document.getElementById("confirm-dialog-confirm"),
     toastRegion: document.getElementById("toast-region"),
   };
 
@@ -121,6 +137,113 @@
       return "Imminente";
     }
     return "À venir";
+  }
+
+  function readStoredTheme() {
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "light" || saved === "dark") {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access errors in restricted modes
+    }
+    return "dark";
+  }
+
+  function applyTheme(theme, persist = false) {
+    const normalized = theme === "light" ? "light" : "dark";
+    state.theme = normalized;
+    document.documentElement.dataset.theme = normalized;
+    if (els.btnTheme) {
+      const isLight = normalized === "light";
+      els.btnTheme.setAttribute("aria-pressed", isLight ? "true" : "false");
+      els.btnTheme.textContent = isLight ? "Thème sombre" : "Thème clair";
+    }
+    if (persist) {
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
+      } catch {
+        // Ignore storage write errors
+      }
+    }
+  }
+
+  function updateSelectedFilePreview(file) {
+    if (!file) {
+      state.pendingUploadFile = null;
+      els.uploadDropzone.classList.remove("has-file");
+      els.uploadFileLabel.textContent = "Choisir un fichier ou glisser-déposer";
+      els.uploadFileMeta.textContent = "";
+      els.uploadFileMeta.hidden = true;
+      return;
+    }
+    state.pendingUploadFile = file;
+    els.uploadDropzone.classList.add("has-file");
+    els.uploadFileLabel.textContent = file.name;
+    const ext = file.name.includes(".") ? file.name.split(".").pop().toUpperCase() : "BIN";
+    els.uploadFileMeta.textContent = `${ext} · ${formatBytes(file.size)}`;
+    els.uploadFileMeta.hidden = false;
+  }
+
+  function openConfirmDialog({ title, message, confirmLabel }) {
+    const dialog = els.confirmDialog;
+    if (!dialog || typeof dialog.showModal !== "function") {
+      return Promise.resolve(false);
+    }
+
+    const previousFocus = document.activeElement;
+    els.confirmDialogTitle.textContent = title;
+    els.confirmDialogMessage.textContent = message;
+    els.confirmDialogConfirm.textContent = confirmLabel || "Confirmer";
+
+    return new Promise((resolve) => {
+      let settled = false;
+
+      function finish(result) {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        els.confirmDialogConfirm.removeEventListener("click", onConfirm);
+        els.confirmDialogCancel.removeEventListener("click", onCancel);
+        dialog.removeEventListener("cancel", onDialogCancel);
+        dialog.removeEventListener("click", onBackdropClick);
+        if (dialog.open) {
+          dialog.close();
+        }
+        if (previousFocus && typeof previousFocus.focus === "function") {
+          previousFocus.focus();
+        }
+        resolve(result);
+      }
+
+      function onConfirm() {
+        finish(true);
+      }
+
+      function onCancel() {
+        finish(false);
+      }
+
+      function onDialogCancel(event) {
+        event.preventDefault();
+        finish(false);
+      }
+
+      function onBackdropClick(event) {
+        if (event.target === dialog) {
+          finish(false);
+        }
+      }
+
+      els.confirmDialogConfirm.addEventListener("click", onConfirm);
+      els.confirmDialogCancel.addEventListener("click", onCancel);
+      dialog.addEventListener("cancel", onDialogCancel);
+      dialog.addEventListener("click", onBackdropClick);
+      dialog.showModal();
+      els.confirmDialogCancel.focus();
+    });
   }
 
   async function apiFetch(url, options = {}) {
@@ -299,6 +422,7 @@
 
     try {
       const doc = await apiFetch(`/api/documents/${docId}`);
+      state.selectedDocFilename = doc.filename;
       els.previewTitle.textContent = doc.filename;
       els.btnClosePreview.hidden = false;
       els.previewEmpty.hidden = true;
@@ -321,6 +445,7 @@
 
       els.previewDownload.setAttribute("href", `/api/documents/${doc.id}/download`);
       els.previewDelete.dataset.docId = String(doc.id);
+      els.previewDelete.dataset.docFilename = doc.filename;
 
       const dlNodes = [];
       if (!doc.deadlines || doc.deadlines.length === 0) {
@@ -328,7 +453,7 @@
       } else {
         for (const dl of doc.deadlines) {
           const li = el("li");
-          li.appendChild(el("span", "", `${dl.due_date} · ${dl.label}`));
+          li.appendChild(el("span", "tabular", `${dl.due_date} · ${dl.label}`));
           const badgeClass =
             dl.status === "done" ? "badge badge-done" : `badge badge-${dl.urgency}`;
           li.appendChild(el("span", badgeClass, urgencyLabel(dl.urgency, dl.status)));
@@ -345,6 +470,7 @@
 
   function closeDocumentPreview() {
     state.selectedDocId = null;
+    state.selectedDocFilename = "";
     els.previewTitle.textContent = "Aperçu du document";
     els.btnClosePreview.hidden = true;
     els.previewContent.hidden = true;
@@ -419,13 +545,109 @@
   async function loadLedger() {
     setBanner(els.ledgerState, "Chargement du journal financier…");
     try {
-      const data = await apiFetch("/api/ledger");
+      const [ledgerData, summaryData] = await Promise.all([
+        apiFetch("/api/ledger"),
+        apiFetch("/api/ledger/summary"),
+      ]);
       setBanner(els.ledgerState, "");
-      renderLedger(data.entries || [], data.totals || {});
+      renderLedger(ledgerData.entries || [], summaryData.totals || ledgerData.totals || {});
+      renderCategoryBreakdown(
+        summaryData.categories || ledgerData.categories || [],
+        summaryData.currency_totals || ledgerData.currency_totals || {},
+      );
     } catch (err) {
       setBanner(els.ledgerState, err.message, true);
       els.ledgerTbody.replaceChildren();
+      els.ledgerCategoriesList.replaceChildren();
     }
+  }
+
+  function renderCategoryBreakdown(categories, currencyTotals) {
+    const summaryBadges = [];
+    for (const [ccy, totals] of Object.entries(currencyTotals)) {
+      summaryBadges.push(
+        el("span", "badge badge-upcoming", `${ccy} Revenus: +${totals.income_formatted}`),
+      );
+      summaryBadges.push(
+        el("span", "badge badge-overdue", `${ccy} Dépenses: -${totals.expenses_formatted}`),
+      );
+      summaryBadges.push(el("span", "badge", `${ccy} Net: ${totals.net_formatted}`));
+    }
+    els.ledgerCurrencyTotals.replaceChildren(...summaryBadges);
+
+    if (categories.length === 0) {
+      els.ledgerCategoriesList.replaceChildren(
+        el("div", "empty-state", "Aucune écriture pour calculer la répartition par catégorie."),
+      );
+      return;
+    }
+
+    const grouped = new Map();
+    for (const item of categories) {
+      const list = grouped.get(item.currency) || [];
+      list.push(item);
+      grouped.set(item.currency, list);
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (const [ccy, items] of grouped.entries()) {
+      const ccyStats = currencyTotals[ccy] || { income_cents: 0, expenses_cents: 0 };
+      const totalExp = Number(ccyStats.expenses_cents) || 0;
+      const totalInc = Number(ccyStats.income_cents) || 0;
+
+      const group = el("div", "breakdown-group");
+      group.appendChild(el("div", "breakdown-group-title", `Devise ${ccy}`));
+
+      for (const item of items) {
+        const row = el("div", "breakdown-row");
+        const head = el("div", "breakdown-row-head");
+        const catLabel = el(
+          "span",
+          "breakdown-cat-name",
+          `${item.category} (${item.entry_count})`,
+        );
+        const netBadge = el("span", "badge", `Net : ${item.net_formatted}`);
+        head.appendChild(catLabel);
+        head.appendChild(netBadge);
+        row.appendChild(head);
+
+        const metrics = el("div", "breakdown-metrics");
+        if (item.expenses_cents > 0) {
+          const pct = totalExp > 0 ? Math.round((item.expenses_cents * 100) / totalExp) : 0;
+          const line = el("div", "breakdown-bar-line");
+          line.appendChild(el("span", "breakdown-kind", "Dépenses"));
+          const prog = el("progress", "category-progress is-expense");
+          prog.max = 100;
+          prog.value = pct;
+          prog.setAttribute("aria-label", `Dépenses ${item.category} (${ccy})`);
+          line.appendChild(prog);
+          line.appendChild(
+            el("span", "breakdown-values amount-neg", `-${item.expenses_formatted} (${pct}%)`),
+          );
+          metrics.appendChild(line);
+        }
+        if (item.income_cents > 0) {
+          const pct = totalInc > 0 ? Math.round((item.income_cents * 100) / totalInc) : 0;
+          const line = el("div", "breakdown-bar-line");
+          line.appendChild(el("span", "breakdown-kind", "Revenus"));
+          const prog = el("progress", "category-progress is-income");
+          prog.max = 100;
+          prog.value = pct;
+          prog.setAttribute("aria-label", `Revenus ${item.category} (${ccy})`);
+          line.appendChild(prog);
+          line.appendChild(
+            el("span", "breakdown-values amount-pos", `+${item.income_formatted} (${pct}%)`),
+          );
+          metrics.appendChild(line);
+        }
+        row.appendChild(metrics);
+        group.appendChild(row);
+      }
+
+      fragment.appendChild(group);
+    }
+
+    els.ledgerCategoriesList.replaceChildren(fragment);
   }
 
   function renderLedger(entries, totals) {
@@ -475,12 +697,94 @@
     }
   }
 
+  function bindDropzoneEvents() {
+    const dz = els.uploadDropzone;
+    if (!dz) {
+      return;
+    }
+
+    dz.addEventListener("dragenter", (event) => {
+      event.preventDefault();
+      state.dragDepth += 1;
+      dz.classList.add("is-dragover");
+    });
+
+    dz.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "copy";
+      }
+      dz.classList.add("is-dragover");
+    });
+
+    dz.addEventListener("dragleave", () => {
+      state.dragDepth = Math.max(0, state.dragDepth - 1);
+      if (state.dragDepth === 0) {
+        dz.classList.remove("is-dragover");
+      }
+    });
+
+    dz.addEventListener("drop", (event) => {
+      event.preventDefault();
+      state.dragDepth = 0;
+      dz.classList.remove("is-dragover");
+      const files = event.dataTransfer && event.dataTransfer.files;
+      if (!files || files.length === 0) {
+        return;
+      }
+      const droppedFile = files[0];
+      try {
+        const dt = new DataTransfer();
+        dt.items.add(droppedFile);
+        els.uploadFile.files = dt.files;
+      } catch {
+        // Fallback relies on state.pendingUploadFile
+      }
+      updateSelectedFilePreview(droppedFile);
+      showToast(`Fichier prêt à chiffrer : ${droppedFile.name}`);
+    });
+  }
+
   function bindEvents() {
-    for (const btn of els.tabButtons) {
+    els.btnTheme.addEventListener("click", () => {
+      const nextTheme = state.theme === "dark" ? "light" : "dark";
+      applyTheme(nextTheme, true);
+    });
+
+    els.btnLock.addEventListener("click", async () => {
+      els.btnLock.disabled = true;
+      try {
+        await apiFetch("/api/session/lock", { method: "POST" });
+        window.location.replace("/");
+      } catch (err) {
+        els.btnLock.disabled = false;
+        showToast(err.message, "error");
+      }
+    });
+
+    els.tabButtons.forEach((btn, idx) => {
       btn.addEventListener("click", () => {
         switchTab(btn.dataset.tab);
       });
-    }
+      btn.addEventListener("keydown", (event) => {
+        let nextIdx = -1;
+        if (event.key === "ArrowRight") {
+          nextIdx = (idx + 1) % els.tabButtons.length;
+        } else if (event.key === "ArrowLeft") {
+          nextIdx = (idx - 1 + els.tabButtons.length) % els.tabButtons.length;
+        } else if (event.key === "Home") {
+          nextIdx = 0;
+        } else if (event.key === "End") {
+          nextIdx = els.tabButtons.length - 1;
+        }
+        if (nextIdx >= 0) {
+          event.preventDefault();
+          const targetBtn = els.tabButtons[nextIdx];
+          switchTab(targetBtn.dataset.tab);
+          targetBtn.focus();
+        }
+      });
+    });
 
     els.searchInput.addEventListener("input", () => {
       state.query = els.searchInput.value.trim();
@@ -503,6 +807,9 @@
       if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) {
         return;
       }
+      if (els.confirmDialog && els.confirmDialog.open) {
+        return;
+      }
       const tag = document.activeElement ? document.activeElement.tagName : "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
         return;
@@ -514,14 +821,15 @@
 
     els.uploadFile.addEventListener("change", () => {
       const file = els.uploadFile.files && els.uploadFile.files[0];
-      els.uploadFileLabel.textContent = file
-        ? `${file.name} (${formatBytes(file.size)})`
-        : "Choisir un fichier ou glisser-déposer";
+      updateSelectedFilePreview(file || null);
     });
+
+    bindDropzoneEvents();
 
     els.uploadForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const file = els.uploadFile.files && els.uploadFile.files[0];
+      const file =
+        (els.uploadFile.files && els.uploadFile.files[0]) || state.pendingUploadFile;
       if (!file) {
         showToast("Sélectionnez un fichier à importer.", "error");
         return;
@@ -539,7 +847,7 @@
         });
         showToast(`Document chiffré et importé : ${res.document.filename}`);
         els.uploadForm.reset();
-        els.uploadFileLabel.textContent = "Choisir un fichier ou glisser-déposer";
+        updateSelectedFilePreview(null);
         await Promise.all([loadOverview(), loadDocuments()]);
         await openDocumentPreview(res.document.id);
       } catch (err) {
@@ -553,9 +861,21 @@
 
     els.previewDelete.addEventListener("click", async () => {
       const docId = Number(els.previewDelete.dataset.docId);
+      const docName =
+        els.previewDelete.dataset.docFilename || state.selectedDocFilename || `#${docId}`;
       if (!docId) {
         return;
       }
+
+      const confirmed = await openConfirmDialog({
+        title: "Supprimer le document ?",
+        message: `Supprimer définitivement « ${docName} » et ses échéances associées du coffre ? Cette action est irréversible.`,
+        confirmLabel: "Supprimer définitivement",
+      });
+      if (!confirmed) {
+        return;
+      }
+
       els.previewDelete.disabled = true;
       try {
         await apiFetch(`/api/documents/${docId}`, { method: "DELETE" });
@@ -628,6 +948,7 @@
   }
 
   function init() {
+    applyTheme(readStoredTheme(), false);
     const today = new Date().toISOString().slice(0, 10);
     if (els.ledgerDate && !els.ledgerDate.value) {
       els.ledgerDate.value = today;

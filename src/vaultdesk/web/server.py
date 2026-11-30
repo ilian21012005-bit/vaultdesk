@@ -35,6 +35,7 @@ from vaultdesk.store import (
     DeadlineRecord,
     DocumentRecord,
     DuplicateDocumentError,
+    LedgerCategorySummary,
     LedgerRecord,
     VaultError,
     VaultIntegrityError,
@@ -120,6 +121,43 @@ def _format_totals(totals: dict[str, int]) -> dict[str, dict[str, Any]]:
             "formatted": Money(cents=cents, currency=ccy).format_display(),
         }
         for ccy, cents in totals.items()
+    }
+
+
+def _serialize_category_summary(item: LedgerCategorySummary) -> dict[str, Any]:
+    return {
+        "currency": item.currency,
+        "category": item.category,
+        "income_cents": item.income_cents,
+        "income_formatted": Money(cents=item.income_cents, currency=item.currency).format_display(),
+        "expenses_cents": item.expenses_cents,
+        "expenses_formatted": Money(
+            cents=item.expenses_cents, currency=item.currency
+        ).format_display(),
+        "net_cents": item.net_cents,
+        "net_formatted": Money(cents=item.net_cents, currency=item.currency).format_display(),
+        "entry_count": item.entry_count,
+    }
+
+
+def _build_currency_totals(
+    categories: list[LedgerCategorySummary],
+) -> dict[str, dict[str, Any]]:
+    by_ccy: dict[str, list[int]] = {}
+    for item in categories:
+        bucket = by_ccy.setdefault(item.currency, [0, 0])
+        bucket[0] += item.income_cents
+        bucket[1] += item.expenses_cents
+    return {
+        ccy: {
+            "income_cents": income,
+            "income_formatted": Money(cents=income, currency=ccy).format_display(),
+            "expenses_cents": expenses,
+            "expenses_formatted": Money(cents=expenses, currency=ccy).format_display(),
+            "net_cents": income - expenses,
+            "net_formatted": Money(cents=income - expenses, currency=ccy).format_display(),
+        }
+        for ccy, (income, expenses) in sorted(by_ccy.items())
     }
 
 
@@ -561,14 +599,46 @@ class _VaultWebHandlers:
         raw_currency = request.query_params.get("currency", "").strip().upper()
         currency = raw_currency if raw_currency else None
 
-        def _fetch() -> tuple[list[LedgerRecord], dict[str, int]]:
-            return self.store.list_ledger(currency=currency), self.store.ledger_summary()
+        def _fetch() -> tuple[list[LedgerRecord], dict[str, int], list[LedgerCategorySummary]]:
+            return (
+                self.store.list_ledger(currency=currency),
+                self.store.ledger_summary(),
+                self.store.ledger_category_summary(currency=currency),
+            )
 
-        entries, totals = await self._run_store(_fetch)
+        entries, totals, categories = await self._run_store(_fetch)
         return JSONResponse(
             {
                 "entries": [_serialize_ledger(e) for e in entries],
                 "totals": _format_totals(totals),
+                "currency_totals": _build_currency_totals(categories),
+                "categories": [_serialize_category_summary(c) for c in categories],
+            }
+        )
+
+    async def api_ledger_summary(self, request: Request) -> Response:
+        if err := self._require_api_auth(request):
+            return err
+        raw_currency = request.query_params.get("currency", "").strip().upper()
+        currency = raw_currency if raw_currency else None
+
+        def _fetch() -> tuple[dict[str, int], list[LedgerCategorySummary]]:
+            return (
+                self.store.ledger_summary(),
+                self.store.ledger_category_summary(currency=currency),
+            )
+
+        totals, categories = await self._run_store(_fetch)
+        filtered_totals = (
+            {ccy: cents for ccy, cents in totals.items() if ccy == currency}
+            if currency is not None
+            else totals
+        )
+        return JSONResponse(
+            {
+                "totals": _format_totals(filtered_totals),
+                "currency_totals": _build_currency_totals(categories),
+                "categories": [_serialize_category_summary(c) for c in categories],
             }
         )
 
@@ -671,6 +741,30 @@ class _VaultWebHandlers:
             headers={"Content-Disposition": 'attachment; filename="vaultdesk-ledger.csv"'},
         )
 
+    async def api_export_deadlines_ics(self, request: Request) -> Response:
+        if err := self._require_api_auth(request):
+            return err
+        ics_content = await self._run_store(self.store.export_deadlines_ics)
+        safe_name = safe_ascii_attachment_filename("vaultdesk-deadlines.ics")
+        return Response(
+            content=ics_content,
+            media_type="text/calendar; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        )
+
+    async def api_session_lock(self, request: Request) -> Response:
+        if err := self._require_api_auth(request, require_csrf=True):
+            return err
+        self.auth_state.lock_session()
+        response = JSONResponse({"locked": True})
+        response.delete_cookie(
+            key=self.auth_state.cookie_name,
+            path="/",
+            httponly=True,
+            samesite="strict",
+        )
+        return response
+
     async def api_verify(self, request: Request) -> Response:
         if err := self._require_api_auth(request, require_csrf=True):
             return err
@@ -713,7 +807,10 @@ class _VaultWebHandlers:
             ),
             Route("/api/ledger", self.api_list_ledger, methods=["GET"]),
             Route("/api/ledger", self.api_add_ledger, methods=["POST"]),
+            Route("/api/ledger/summary", self.api_ledger_summary, methods=["GET"]),
             Route("/api/export/ledger.csv", self.api_export_ledger_csv, methods=["GET"]),
+            Route("/api/export/deadlines.ics", self.api_export_deadlines_ics, methods=["GET"]),
+            Route("/api/session/lock", self.api_session_lock, methods=["POST"]),
             Route("/api/verify", self.api_verify, methods=["POST"]),
             Mount("/static", app=StaticFiles(directory=str(_STATIC_DIR)), name="static"),
         ]
