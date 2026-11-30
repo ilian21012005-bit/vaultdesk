@@ -158,6 +158,63 @@ if [[ "$DOC_COUNT" != "1" ]]; then
   exit 1
 fi
 
+echo "[e2e] Verifying inline metadata edit (PATCH /api/documents/{id}) & FTS5 refresh..."
+ab fill "#preview-edit-title" "Facture Renommee E2E.md" >/dev/null
+ab fill "#preview-edit-tags" "energie, e2e-edited" >/dev/null
+ab click "#btn-preview-save" >/dev/null
+ab wait 500 >/dev/null
+UPDATED_TITLE="$(ab_eval "document.getElementById('preview-title').textContent")"
+if [[ "$UPDATED_TITLE" != "Facture Renommee E2E.md" ]]; then
+  echo "ERROR: Expected updated preview title, got: $UPDATED_TITLE" >&2
+  exit 1
+fi
+ab fill "#search-input" "e2e-edited" >/dev/null
+ab wait 500 >/dev/null
+EDITED_HITS="$(ab_eval "document.querySelectorAll('#documents-list .doc-item').length")"
+if [[ "$EDITED_HITS" != "1" ]]; then
+  echo "ERROR: Expected 1 FTS5 hit for updated tag 'e2e-edited', got: $EDITED_HITS" >&2
+  exit 1
+fi
+
+echo "[e2e] Verifying encrypted backup button & download endpoint..."
+BACKUP_HREF="$(ab_eval "document.getElementById('btn-export-backup').getAttribute('href')")"
+if [[ "$BACKUP_HREF" != "/api/export/backup.tar.gz" ]]; then
+  echo "ERROR: Unexpected backup export href: $BACKUP_HREF" >&2
+  exit 1
+fi
+BACKUP_CHECK="$(ab_eval "(async () => { const r = await fetch('/api/export/backup.tar.gz', { credentials: 'same-origin' }); const buf = await r.arrayBuffer(); return r.status + ':' + (r.headers.get('content-type') || '') + ':' + buf.byteLength; })()")"
+if [[ "$BACKUP_CHECK" != 200:application/gzip:* ]]; then
+  echo "ERROR: Backup download check failed: $BACKUP_CHECK" >&2
+  exit 1
+fi
+
+echo "[e2e] Verifying '?' keyboard shortcuts dialog and 'Escape' close..."
+ab click "#tab-documents" >/dev/null
+ab wait 200 >/dev/null
+ab_eval "document.activeElement && document.activeElement.blur(); document.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true })); String(document.getElementById('shortcuts-dialog').open)" >/dev/null
+ab wait 200 >/dev/null
+SHORTCUTS_OPEN="$(ab_eval "String(document.getElementById('shortcuts-dialog').open)")"
+if [[ "$SHORTCUTS_OPEN" != "true" ]]; then
+  echo "ERROR: Expected shortcuts-dialog to open on '?', got: $SHORTCUTS_OPEN" >&2
+  exit 1
+fi
+ab click "#shortcuts-dialog-close" >/dev/null
+ab wait 200 >/dev/null
+SHORTCUTS_CLOSED="$(ab_eval "String(document.getElementById('shortcuts-dialog').open)")"
+if [[ "$SHORTCUTS_CLOSED" != "false" ]]; then
+  echo "ERROR: Expected shortcuts-dialog to close, got: $SHORTCUTS_CLOSED" >&2
+  exit 1
+fi
+ab_eval "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));" >/dev/null
+ab wait 200 >/dev/null
+PREVIEW_HIDDEN="$(ab_eval "String(document.getElementById('preview-content').hidden)")"
+if [[ "$PREVIEW_HIDDEN" != "true" ]]; then
+  echo "ERROR: Expected Escape to close document preview drawer, got hidden=$PREVIEW_HIDDEN" >&2
+  exit 1
+fi
+ab fill "#search-input" "" >/dev/null
+ab wait 300 >/dev/null
+
 echo "[e2e] Verifying Deadlines tab & .ics export..."
 ab click "#tab-deadlines" >/dev/null
 ab wait 400 >/dev/null
@@ -242,4 +299,4 @@ if [[ "$LOCKED_TEXT" != *"verrouillé"* ]]; then
   exit 1
 fi
 
-echo "[e2e] PASS: VaultDesk browser E2E QA succeeded (auth, upload, XSS immunity, FTS5, deadlines, ledger, desktop+mobile, 0 errors)."
+echo "[e2e] PASS: VaultDesk browser E2E QA succeeded (auth, upload, inline edit, backup, shortcuts, XSS immunity, FTS5, deadlines, ledger, desktop+mobile, 0 errors)."

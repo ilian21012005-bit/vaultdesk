@@ -6,10 +6,13 @@ import contextlib
 import functools
 import html
 import json
+import os
 import socket
+import tempfile
 import threading
 import webbrowser
 from collections.abc import Callable, Collection
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
@@ -33,6 +36,7 @@ from vaultdesk.ingest import (
 )
 from vaultdesk.store import (
     DeadlineRecord,
+    DocumentNotFoundError,
     DocumentRecord,
     DuplicateDocumentError,
     LedgerCategorySummary,
@@ -40,6 +44,7 @@ from vaultdesk.store import (
     VaultError,
     VaultIntegrityError,
     VaultStore,
+    create_encrypted_backup,
 )
 from vaultdesk.web.security import (
     SECURITY_HEADERS,
@@ -53,6 +58,7 @@ from vaultdesk.web.security import (
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_REQUEST_BODY_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
+MAX_JSON_BODY_BYTES = 64 * 1024
 _UPLOAD_CHUNK_BYTES = 256 * 1024
 _BODY_CAP_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _SECURITY_HEADER_NAMES = frozenset(name for name, _ in SECURITY_HEADERS)
@@ -543,7 +549,7 @@ class _VaultWebHandlers:
             )
         except DuplicateDocumentError:
             return JSONResponse({"error": "Document already exists in vault"}, status_code=409)
-        except VaultError as exc:
+        except (ValueError, TypeError, VaultError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
 
         return JSONResponse(
@@ -568,6 +574,105 @@ class _VaultWebHandlers:
         if not deleted:
             return JSONResponse({"error": "Document not found"}, status_code=404)
         return JSONResponse({"deleted": True, "id": doc_id})
+
+    async def _parse_json_object_body(
+        self,
+        request: Request,
+        *,
+        max_bytes: int = MAX_JSON_BODY_BYTES,
+    ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+        raw_ct = request.headers.get("content-type", "")
+        media_type = raw_ct.split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            return None, JSONResponse(
+                {"error": "Content-Type must be application/json"},
+                status_code=415,
+            )
+
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                cl_val = int(raw_cl)
+            except ValueError:
+                return None, JSONResponse(
+                    {"error": "Invalid Content-Length header"}, status_code=400
+                )
+            if cl_val < 0:
+                return None, JSONResponse(
+                    {"error": "Invalid Content-Length header"}, status_code=400
+                )
+            if cl_val > max_bytes:
+                return None, JSONResponse(
+                    {"error": f"JSON body exceeds {max_bytes} bytes"},
+                    status_code=413,
+                )
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                return None, JSONResponse(
+                    {"error": f"JSON body exceeds {max_bytes} bytes"},
+                    status_code=413,
+                )
+            chunks.append(chunk)
+
+        try:
+            payload = json.loads(b"".join(chunks).decode("utf-8"))
+        except UnicodeDecodeError, json.JSONDecodeError, ValueError:
+            return None, JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(payload, dict):
+            return None, JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+        return payload, None
+
+    async def api_update_document(self, request: Request) -> Response:
+        if err := self._require_api_auth(request, require_csrf=True):
+            return err
+        try:
+            doc_id = int(request.path_params["doc_id"])
+        except ValueError:
+            return JSONResponse({"error": "Invalid document id"}, status_code=400)
+
+        payload, err_resp = await self._parse_json_object_body(request)
+        if err_resp is not None or payload is None:
+            return err_resp or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+
+        unexpected = set(payload.keys()) - {"title", "tags"}
+        if unexpected:
+            return JSONResponse(
+                {"error": f"Unexpected fields: {', '.join(sorted(unexpected))}"},
+                status_code=422,
+            )
+        if "title" not in payload and "tags" not in payload:
+            return JSONResponse(
+                {"error": "At least one of title or tags must be provided"},
+                status_code=422,
+            )
+
+        raw_title = payload.get("title")
+        if "title" in payload and not isinstance(raw_title, str):
+            return JSONResponse({"error": "title must be a string"}, status_code=422)
+
+        raw_tags = payload.get("tags")
+        if "tags" in payload and (
+            not isinstance(raw_tags, list) or not all(isinstance(t, str) for t in raw_tags)
+        ):
+            return JSONResponse({"error": "tags must be a list of strings"}, status_code=422)
+
+        try:
+            updated = await self._run_store(
+                self.store.update_document_metadata,
+                doc_id,
+                title=raw_title if "title" in payload else None,
+                tags=raw_tags if "tags" in payload else None,
+            )
+        except DocumentNotFoundError:
+            return JSONResponse({"error": "Document not found"}, status_code=404)
+        except (ValueError, TypeError, VaultError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+
+        return JSONResponse({"document": _serialize_document(updated)}, status_code=200)
 
     async def api_list_deadlines(self, request: Request) -> Response:
         if err := self._require_api_auth(request):
@@ -716,12 +821,9 @@ class _VaultWebHandlers:
     async def api_add_ledger(self, request: Request) -> Response:
         if err := self._require_api_auth(request, require_csrf=True):
             return err
-        try:
-            payload = await request.json()
-        except json.JSONDecodeError, ValueError:
-            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
-        if not isinstance(payload, dict):
-            return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+        payload, err_resp = await self._parse_json_object_body(request)
+        if err_resp is not None or payload is None:
+            return err_resp or JSONResponse({"error": "Invalid JSON body"}, status_code=400)
 
         parsed, err_resp = self._parse_ledger_payload(payload)
         if err_resp is not None or parsed is None:
@@ -767,6 +869,38 @@ class _VaultWebHandlers:
             headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
         )
 
+    async def api_export_backup(self, request: Request) -> Response:
+        if err := self._require_api_auth(request):
+            return err
+        with tempfile.TemporaryDirectory(prefix="vaultdesk-web-backup-") as tmp_dir:
+            os.chmod(tmp_dir, 0o700)
+            tmp_backup = Path(tmp_dir) / "vaultdesk-backup.tar.gz"
+            try:
+                await self._run_store(
+                    create_encrypted_backup,
+                    self.store.vault_dir,
+                    tmp_backup,
+                    acquire_lock=False,
+                )
+                archive_bytes = tmp_backup.read_bytes()
+            except (VaultError, OSError) as exc:
+                return JSONResponse({"error": str(exc)}, status_code=500)
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp_backup.unlink(missing_ok=True)
+
+        date_stamp = datetime.now(UTC).strftime("%Y%m%d")
+        filename = safe_ascii_attachment_filename(f"vaultdesk-backup-{date_stamp}.tar.gz")
+        return Response(
+            content=archive_bytes,
+            media_type="application/gzip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     async def api_session_lock(self, request: Request) -> Response:
         if err := self._require_api_auth(request, require_csrf=True):
             return err
@@ -808,6 +942,7 @@ class _VaultWebHandlers:
             Route("/api/documents", self.api_list_documents, methods=["GET"]),
             Route("/api/documents/upload", self.api_upload_document, methods=["POST"]),
             Route("/api/documents/{doc_id:int}", self.api_get_document, methods=["GET"]),
+            Route("/api/documents/{doc_id:int}", self.api_update_document, methods=["PATCH"]),
             Route("/api/documents/{doc_id:int}", self.api_delete_document, methods=["DELETE"]),
             Route(
                 "/api/documents/{doc_id:int}/download",
@@ -825,6 +960,7 @@ class _VaultWebHandlers:
             Route("/api/ledger/summary", self.api_ledger_summary, methods=["GET"]),
             Route("/api/export/ledger.csv", self.api_export_ledger_csv, methods=["GET"]),
             Route("/api/export/deadlines.ics", self.api_export_deadlines_ics, methods=["GET"]),
+            Route("/api/export/backup.tar.gz", self.api_export_backup, methods=["GET"]),
             Route("/api/session/lock", self.api_session_lock, methods=["POST"]),
             Route("/api/verify", self.api_verify, methods=["POST"]),
             Mount("/static", app=StaticFiles(directory=str(_STATIC_DIR)), name="static"),

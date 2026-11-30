@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import struct
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -54,6 +55,9 @@ from vaultdesk.store.audit import (
 
 SNAPSHOT_VERSION = 1
 MAX_ABS_AMOUNT_CENTS = 10**15
+MAX_DOCUMENT_TITLE_CHARS = 200
+MAX_DOCUMENT_TAGS = 20
+MAX_TAG_CHARS = 40
 _LOCK_FILENAME = "vault.lock"
 _KEY_MANIFEST_FILENAME = "vault.key.json"
 _AUDIT_FILENAME = "audit.jsonl"
@@ -122,6 +126,10 @@ class VaultLockError(VaultError):
 
 class DuplicateDocumentError(VaultError):
     """Raised when attempting to ingest a document whose SHA-256 already exists in the vault."""
+
+
+class DocumentNotFoundError(VaultError):
+    """Raised when a requested document ID does not exist in the vault."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,6 +487,12 @@ def _prepare_ledger_item(item: Mapping[str, object]) -> _PreparedLedgerEntry:
     )
 
 
+def _has_disallowed_control_char(text: str) -> bool:
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in {"Cc", "Cf"} for ch in text
+    )
+
+
 def _normalize_tags(tags: Sequence[str]) -> tuple[str, ...]:
     seen: set[str] = set()
     normalized: list[str] = []
@@ -490,6 +504,38 @@ def _normalize_tags(tags: Sequence[str]) -> tuple[str, ...]:
             seen.add(cleaned)
             normalized.append(cleaned)
     return tuple(normalized)
+
+
+def _validate_document_title(title: object) -> str:
+    if not isinstance(title, str):
+        raise TypeError("title must be a string")
+    stripped = " ".join(title.split()).strip()
+    if not stripped:
+        raise ValueError("title must be a non-empty string")
+    if len(stripped) > MAX_DOCUMENT_TITLE_CHARS:
+        raise ValueError(f"title must be at most {MAX_DOCUMENT_TITLE_CHARS} characters")
+    if _has_disallowed_control_char(stripped):
+        raise ValueError("title contains invalid control or formatting characters")
+    if "/" in stripped or "\\" in stripped or ".." in stripped:
+        raise ValueError("title must not contain path separators or '..'")
+    cleaned = stripped.strip(" .")
+    if not cleaned:
+        raise ValueError("title must be a non-empty string")
+    return cleaned
+
+
+def _validate_and_normalize_tags(tags: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(tags, (str, bytes)) or not isinstance(tags, Sequence):
+        raise TypeError("tags must be a sequence of strings")
+    norm_tags = _normalize_tags(tags)
+    if len(norm_tags) > MAX_DOCUMENT_TAGS:
+        raise ValueError(f"At most {MAX_DOCUMENT_TAGS} tags are allowed")
+    for tag in norm_tags:
+        if len(tag) > MAX_TAG_CHARS:
+            raise ValueError(f"Tag exceeds {MAX_TAG_CHARS} characters: {tag!r}")
+        if _has_disallowed_control_char(tag):
+            raise ValueError("Tag contains invalid control or formatting characters")
+    return norm_tags
 
 
 def _row_to_document(row: sqlite3.Row) -> DocumentRecord:
@@ -873,7 +919,7 @@ class VaultStore:
             raise DuplicateDocumentError(f"Document already exists with sha256 {sha256_hex}")
 
         safe_filename = sanitize_display_filename(filename)
-        norm_tags = _normalize_tags(tags)
+        norm_tags = _validate_and_normalize_tags(tags)
         tags_json = json.dumps(list(norm_tags), ensure_ascii=False)
         tags_fts = " ".join(norm_tags)
         blob_id = hmac_blob_id(self._keys.k_id, sha256_hex)
@@ -1074,6 +1120,55 @@ class VaultStore:
             with contextlib.suppress(OSError):
                 self._blob_path(doc.blob_id).unlink(missing_ok=True)
         return True
+
+    def update_document_metadata(
+        self,
+        doc_id: int,
+        *,
+        title: str | None = None,
+        tags: Sequence[str] | None = None,
+    ) -> DocumentRecord:
+        """Update document title/tags, sync FTS5 index, seal snapshot, and append audit log."""
+        self._ensure_open()
+        if not _is_strict_int(doc_id):
+            raise TypeError("doc_id must be an integer")
+        if title is None and tags is None:
+            raise ValueError("At least one of title or tags must be provided")
+
+        doc = self.get_document(doc_id)
+        if doc is None:
+            raise DocumentNotFoundError(f"Document {doc_id} not found")
+
+        new_filename = _validate_document_title(title) if title is not None else doc.filename
+        new_tags = _validate_and_normalize_tags(tags) if tags is not None else doc.tags
+        tags_json = json.dumps(list(new_tags), ensure_ascii=False)
+        tags_fts = " ".join(new_tags)
+
+        with self._conn:
+            self._conn.execute(
+                "UPDATE documents SET filename = ?, tags_json = ? WHERE id = ?",
+                (new_filename, tags_json, doc_id),
+            )
+            self._conn.execute("DELETE FROM documents_fts WHERE doc_id = ?", (doc_id,))
+            self._conn.execute(
+                """
+                INSERT INTO documents_fts (doc_id, filename, tags, extracted_text)
+                VALUES (?, ?, ?, ?)
+                """,
+                (doc_id, new_filename, tags_fts, doc.extracted_text),
+            )
+
+        self._commit_snapshot(
+            action="update_document_metadata",
+            payload={
+                "doc_id": doc_id,
+                "filename": new_filename,
+                "tags": list(new_tags),
+            },
+        )
+        updated = self.get_document(doc_id)
+        assert updated is not None
+        return updated
 
     def add_ledger_entry(
         self,

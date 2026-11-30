@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
 
 from vaultdesk.crypto import KdfParams
-from vaultdesk.store import VaultStore
+from vaultdesk.store import VaultStore, verify_encrypted_backup
 from vaultdesk.web import (
     CSP_HEADER,
     MAX_UPLOAD_BYTES,
@@ -691,3 +693,172 @@ def test_ledger_currency_filter_and_validation(web_ctx) -> None:
 
     r_bad_summary = client.get("/api/ledger/summary", params={"currency": "EU1"})
     assert r_bad_summary.status_code == 422
+
+
+def test_patch_document_metadata_csrf_validation_and_fts5_update(web_ctx) -> None:
+    _, auth_state, client = web_ctx
+    headers = _authenticate(client, auth_state)
+
+    r_up = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={
+            "file": ("brouillon_note.md", b"# Note EDF\nEcheance 2026-12-20\n", "text/markdown")
+        },
+        data={"tags": "draft, energie"},
+    )
+    assert r_up.status_code == 201
+    doc_id = r_up.json()["document"]["id"]
+
+    # Unauthenticated & CSRF checks
+    assert (
+        client.patch(
+            f"/api/documents/{doc_id}",
+            headers={"Origin": TEST_BASE_URL},
+            json={"title": "Renamed.md"},
+        ).status_code
+        == 403
+    )
+
+    # Missing document -> 404
+    r_missing = client.patch(
+        "/api/documents/99999",
+        headers=headers,
+        json={"title": "Renamed.md"},
+    )
+    assert r_missing.status_code == 404
+
+    # Invalid payloads -> 422
+    for bad_payload in (
+        {},
+        {"title": ""},
+        {"title": "   "},
+        {"title": "x" * 201},
+        {"title": "../evil.md"},
+        {"tags": ["a" * 41]},
+        {"tags": [f"t{i}" for i in range(21)]},
+        {"unknown": "field"},
+    ):
+        r_bad = client.patch(f"/api/documents/{doc_id}", headers=headers, json=bad_payload)
+        assert r_bad.status_code == 422, (
+            f"Expected 422 for {bad_payload!r}, got {r_bad.status_code}"
+        )
+
+    # Valid PATCH updates title, deduplicates tags, and refreshes FTS5 index
+    r_ok = client.patch(
+        f"/api/documents/{doc_id}",
+        headers=headers,
+        json={"title": "Facture Finale EDF.md", "tags": ["energie", "paye", "energie"]},
+    )
+    assert r_ok.status_code == 200
+    _assert_security_headers(r_ok.headers)
+    updated = r_ok.json()["document"]
+    assert updated["filename"] == "Facture Finale EDF.md"
+    assert updated["tags"] == ["energie", "paye"]
+
+    assert client.get("/api/documents", params={"q": "brouillon_note"}).json()["documents"] == []
+    assert client.get("/api/documents", params={"q": "draft"}).json()["documents"] == []
+    hits = client.get("/api/documents", params={"q": "Finale"}).json()["documents"]
+    assert len(hits) == 1
+    assert hits[0]["id"] == doc_id
+    assert client.get("/api/documents", params={"q": "paye"}).json()["documents"][0]["id"] == doc_id
+
+
+def test_export_encrypted_backup_endpoint(web_ctx, tmp_path: Path) -> None:
+    store, auth_state, client = web_ctx
+
+    assert client.get("/api/export/backup.tar.gz").status_code == 401
+
+    headers = _authenticate(client, auth_state)
+    client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("secret_invoice.txt", b"SUPER_SECRET_BACKUP_CONTENT", "text/plain")},
+        data={"tags": "backup"},
+    )
+
+    resp = client.get("/api/export/backup.tar.gz")
+    assert resp.status_code == 200
+    _assert_security_headers(resp.headers)
+    assert resp.headers["content-type"].startswith("application/gzip")
+    expected_date = datetime.now(UTC).strftime("%Y%m%d")
+    assert (
+        resp.headers["content-disposition"]
+        == f'attachment; filename="vaultdesk-backup-{expected_date}.tar.gz"'
+    )
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert b"SUPER_SECRET_BACKUP_CONTENT" not in resp.content
+
+    archive_file = tmp_path / "downloaded.tar.gz"
+    archive_file.write_bytes(resp.content)
+    verified = verify_encrypted_backup(archive_file)
+    assert verified["ok"] is True
+    assert verified["file_count"] >= 4
+    assert store.verify().ok is True
+
+
+def test_patch_and_json_endpoints_content_type_size_cap_and_control_chars(web_ctx) -> None:
+    _, auth_state, client = web_ctx
+    headers = _authenticate(client, auth_state)
+
+    r_up = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("doc.txt", b"hello document", "text/plain")},
+        data={"tags": "initial"},
+    )
+    assert r_up.status_code == 201
+    doc_id = r_up.json()["document"]["id"]
+
+    # Wrong Content-Type -> 415
+    r_wrong_ct = client.patch(
+        f"/api/documents/{doc_id}",
+        headers={**headers, "Content-Type": "text/plain"},
+        content=b'{"title": "New.txt"}',
+    )
+    assert r_wrong_ct.status_code == 415
+
+    r_ledger_wrong_ct = client.post(
+        "/api/ledger",
+        headers={**headers, "Content-Type": "text/plain"},
+        content=b'{"entry_date": "2026-11-01", "payee": "X", "amount": "10.00", "currency": "EUR"}',
+    )
+    assert r_ledger_wrong_ct.status_code == 415
+
+    # Oversized JSON body (> 64 KiB) -> 413
+    oversized_body = json.dumps({"title": "a" * (65 * 1024)}).encode("utf-8")
+    r_huge = client.patch(
+        f"/api/documents/{doc_id}",
+        headers={**headers, "Content-Type": "application/json"},
+        content=oversized_body,
+    )
+    assert r_huge.status_code == 413
+
+    # Non-list tags / non-string tag items -> 422 (never splits bare string into chars)
+    for bad_tags in ("abc", [123], {"a": "b"}):
+        r_bad_tags = client.patch(
+            f"/api/documents/{doc_id}",
+            headers=headers,
+            json={"tags": bad_tags},
+        )
+        assert r_bad_tags.status_code == 422
+
+    # Control chars and Bidi overrides in title or tags -> 422
+    for bad_str in ("bad\x00name", "bad\x1b[31mname", "bad\u202ename"):
+        assert (
+            client.patch(
+                f"/api/documents/{doc_id}",
+                headers=headers,
+                json={"title": bad_str},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.patch(
+                f"/api/documents/{doc_id}",
+                headers=headers,
+                json={"tags": [bad_str]},
+            ).status_code
+            == 422
+        )

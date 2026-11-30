@@ -39,6 +39,17 @@
         <a id="btn-export-csv" href="/api/export/ledger.csv" class="btn btn-primary btn-sm">
           Exporter CSV
         </a>
+        <a id="btn-export-backup" href="/api/export/backup.tar.gz" class="btn btn-secondary btn-sm">
+          Sauvegarde chiffrée
+        </a>
+        <button
+          id="btn-shortcuts"
+          type="button"
+          class="btn btn-ghost btn-sm"
+          aria-label="Afficher les raccourcis clavier"
+        >
+          ?
+        </button>
         <button id="btn-lock" type="button" class="btn btn-danger btn-sm">
           Verrouiller
         </button>
@@ -172,6 +183,38 @@
           </div>
           <div id="preview-content" hidden>
             <dl id="preview-meta" class="meta-grid"></dl>
+            <form id="preview-edit-form" class="preview-edit-form">
+              <div class="preview-edit-fields">
+                <label class="field">
+                  <span>Titre du document</span>
+                  <input
+                    id="preview-edit-title"
+                    name="title"
+                    type="text"
+                    class="input"
+                    maxlength="200"
+                    required
+                    autocomplete="off"
+                  >
+                </label>
+                <label class="field">
+                  <span>Tags (séparés par des virgules)</span>
+                  <input
+                    id="preview-edit-tags"
+                    name="tags"
+                    type="text"
+                    class="input"
+                    placeholder="facture, energie"
+                    autocomplete="off"
+                  >
+                </label>
+              </div>
+              <div class="preview-edit-actions">
+                <button id="btn-preview-save" type="submit" class="btn btn-primary btn-sm">
+                  Enregistrer les métadonnées
+                </button>
+              </div>
+            </form>
             <div class="preview-actions">
               <a id="preview-download" href="#" class="btn btn-secondary btn-sm">Télécharger</a>
               <button id="preview-delete" type="button" class="btn btn-danger btn-sm">
@@ -343,6 +386,36 @@
           Supprimer définitivement
         </button>
       </div>
+    </div>
+  </dialog>
+
+  <dialog
+    id="shortcuts-dialog"
+    class="confirm-dialog shortcuts-dialog"
+    aria-modal="true"
+    aria-labelledby="shortcuts-dialog-title"
+  >
+    <div class="dialog-body">
+      <div class="dialog-header-row">
+        <h2 id="shortcuts-dialog-title">Raccourcis clavier</h2>
+        <button id="shortcuts-dialog-close" type="button" class="btn btn-ghost btn-sm">
+          Fermer
+        </button>
+      </div>
+      <dl class="shortcuts-list">
+        <div class="shortcut-row">
+          <dt><kbd>/</kbd></dt>
+          <dd>Rechercher dans les documents (FTS5)</dd>
+        </div>
+        <div class="shortcut-row">
+          <dt><kbd>?</kbd></dt>
+          <dd>Afficher cette aide des raccourcis clavier</dd>
+        </div>
+        <div class="shortcut-row">
+          <dt><kbd>Échap</kbd></dt>
+          <dd>Fermer la fenêtre active ou l'aperçu du document</dd>
+        </div>
+      </dl>
     </div>
   </dialog>
 
