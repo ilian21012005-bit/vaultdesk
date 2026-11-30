@@ -29,17 +29,14 @@ def escape_ics_text(value: str) -> str:
         ch for ch in normalized if ch == "\n" or (ord(ch) >= 0x20 and ord(ch) != 0x7F)
     )
     return (
-        cleaned.replace("\\", "\\\\")
-        .replace(";", "\\;")
-        .replace(",", "\\,")
-        .replace("\n", "\\n")
+        cleaned.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
     )
 
 
 def fold_ics_line(line: str, max_octets: int = _MAX_ICS_LINE_OCTETS) -> str:
     """Fold a single iCalendar content line at <= 75 UTF-8 octets per RFC 5545 Section 3.1."""
-    if max_octets < 4:
-        raise ValueError(f"max_octets must be >= 4, got {max_octets}")
+    if max_octets < 5:
+        raise ValueError(f"max_octets must be >= 5, got {max_octets}")
     encoded = line.encode("utf-8")
     if len(encoded) <= max_octets:
         return line
