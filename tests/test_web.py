@@ -673,3 +673,21 @@ def test_session_lock_invalidates_cookie_and_csrf_token(web_ctx) -> None:
     assert r_root.status_code == 401
     assert "verrouillé" in r_root.text
     assert client.post("/api/verify", headers=headers).status_code == 401
+
+
+def test_ledger_currency_filter_and_validation(web_ctx) -> None:
+    store, auth_state, client = web_ctx
+    _authenticate(client, auth_state)
+
+    store.add_ledger_entry("2026-10-01", "Prestation", 5000, "EUR", category="client")
+    store.add_ledger_entry("2026-10-02", "Cloud", -2500, "USD", category="infra")
+
+    r_eur = client.get("/api/ledger", params={"currency": "eur"})
+    assert r_eur.status_code == 200
+    assert list(r_eur.json()["currency_totals"].keys()) == ["EUR"]
+
+    r_bad_ledger = client.get("/api/ledger", params={"currency": "INVALID"})
+    assert r_bad_ledger.status_code == 422
+
+    r_bad_summary = client.get("/api/ledger/summary", params={"currency": "EU1"})
+    assert r_bad_summary.status_code == 422

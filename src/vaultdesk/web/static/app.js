@@ -188,7 +188,7 @@
 
   function openConfirmDialog({ title, message, confirmLabel }) {
     const dialog = els.confirmDialog;
-    if (!dialog || typeof dialog.showModal !== "function") {
+    if (!dialog || typeof dialog.showModal !== "function" || dialog.open) {
       return Promise.resolve(false);
     }
 
@@ -208,11 +208,12 @@
         els.confirmDialogConfirm.removeEventListener("click", onConfirm);
         els.confirmDialogCancel.removeEventListener("click", onCancel);
         dialog.removeEventListener("cancel", onDialogCancel);
+        dialog.removeEventListener("close", onDialogClose);
         dialog.removeEventListener("click", onBackdropClick);
         if (dialog.open) {
           dialog.close();
         }
-        if (previousFocus && typeof previousFocus.focus === "function") {
+        if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === "function") {
           previousFocus.focus();
         }
         resolve(result);
@@ -231,6 +232,10 @@
         finish(false);
       }
 
+      function onDialogClose() {
+        finish(false);
+      }
+
       function onBackdropClick(event) {
         if (event.target === dialog) {
           finish(false);
@@ -240,6 +245,7 @@
       els.confirmDialogConfirm.addEventListener("click", onConfirm);
       els.confirmDialogCancel.addEventListener("click", onCancel);
       dialog.addEventListener("cancel", onDialogCancel);
+      dialog.addEventListener("close", onDialogClose);
       dialog.addEventListener("click", onBackdropClick);
       dialog.showModal();
       els.confirmDialogCancel.focus();
@@ -415,13 +421,12 @@
   }
 
   async function openDocumentPreview(docId) {
-    state.selectedDocId = docId;
-    for (const item of els.documentsList.querySelectorAll(".doc-item")) {
-      item.classList.toggle("is-selected", item.dataset.docId === String(docId));
-    }
-
     try {
       const doc = await apiFetch(`/api/documents/${docId}`);
+      state.selectedDocId = docId;
+      for (const item of els.documentsList.querySelectorAll(".doc-item")) {
+        item.classList.toggle("is-selected", item.dataset.docId === String(docId));
+      }
       state.selectedDocFilename = doc.filename;
       els.previewTitle.textContent = doc.filename;
       els.btnClosePreview.hidden = false;
@@ -882,6 +887,9 @@
         showToast("Document supprimé du coffre.");
         closeDocumentPreview();
         await Promise.all([loadOverview(), loadDocuments()]);
+        if (els.searchInput && typeof els.searchInput.focus === "function") {
+          els.searchInput.focus();
+        }
       } catch (err) {
         showToast(err.message, "error");
       } finally {

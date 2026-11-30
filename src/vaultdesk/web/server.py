@@ -597,7 +597,12 @@ class _VaultWebHandlers:
         if err := self._require_api_auth(request):
             return err
         raw_currency = request.query_params.get("currency", "").strip().upper()
-        currency = raw_currency if raw_currency else None
+        currency: str | None = None
+        if raw_currency:
+            try:
+                currency = Money(cents=0, currency=raw_currency).currency
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422)
 
         def _fetch() -> tuple[list[LedgerRecord], dict[str, int], list[LedgerCategorySummary]]:
             return (
@@ -607,10 +612,15 @@ class _VaultWebHandlers:
             )
 
         entries, totals, categories = await self._run_store(_fetch)
+        filtered_totals = (
+            {ccy: cents for ccy, cents in totals.items() if ccy == currency}
+            if currency is not None
+            else totals
+        )
         return JSONResponse(
             {
                 "entries": [_serialize_ledger(e) for e in entries],
-                "totals": _format_totals(totals),
+                "totals": _format_totals(filtered_totals),
                 "currency_totals": _build_currency_totals(categories),
                 "categories": [_serialize_category_summary(c) for c in categories],
             }
@@ -620,7 +630,12 @@ class _VaultWebHandlers:
         if err := self._require_api_auth(request):
             return err
         raw_currency = request.query_params.get("currency", "").strip().upper()
-        currency = raw_currency if raw_currency else None
+        currency: str | None = None
+        if raw_currency:
+            try:
+                currency = Money(cents=0, currency=raw_currency).currency
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422)
 
         def _fetch() -> tuple[dict[str, int], list[LedgerCategorySummary]]:
             return (
