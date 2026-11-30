@@ -120,6 +120,17 @@ if [[ "$CURRENT_URL" != http://127.0.0.1:*/ ]]; then
   exit 1
 fi
 
+echo "[e2e] Verifying theme toggle (dark <-> light)..."
+ab click "#btn-theme" >/dev/null
+ab wait 200 >/dev/null
+THEME_AFTER="$(ab_eval "document.documentElement.dataset.theme")"
+if [[ "$THEME_AFTER" != "light" ]]; then
+  echo "ERROR: Expected theme 'light' after toggle, got: $THEME_AFTER" >&2
+  exit 1
+fi
+ab click "#btn-theme" >/dev/null
+ab wait 200 >/dev/null
+
 echo "[e2e] Uploading Markdown fixture with XSS payload & deadline..."
 ab upload "#upload-file" "$FIXTURE_MD" >/dev/null
 ab fill "#upload-tags" "energie, xss-check" >/dev/null
@@ -147,7 +158,7 @@ if [[ "$DOC_COUNT" != "1" ]]; then
   exit 1
 fi
 
-echo "[e2e] Verifying Deadlines and Ledger tabs..."
+echo "[e2e] Verifying Deadlines tab & .ics export..."
 ab click "#tab-deadlines" >/dev/null
 ab wait 400 >/dev/null
 DL_COUNT="$(ab_eval "document.querySelectorAll('#deadlines-list .deadline-card').length")"
@@ -155,12 +166,23 @@ if [[ "$DL_COUNT" != "1" ]]; then
   echo "ERROR: Expected 1 rendered deadline card, got: $DL_COUNT" >&2
   exit 1
 fi
+ICS_HREF="$(ab_eval "document.getElementById('btn-export-ics').getAttribute('href')")"
+if [[ "$ICS_HREF" != "/api/export/deadlines.ics" ]]; then
+  echo "ERROR: Unexpected .ics export href: $ICS_HREF" >&2
+  exit 1
+fi
 
+echo "[e2e] Verifying Ledger tab & pure CSS <progress> category breakdown..."
 ab click "#tab-ledger" >/dev/null
 ab wait 400 >/dev/null
 LEDGER_ROWS="$(ab_eval "document.querySelectorAll('#ledger-tbody tr').length")"
 if [[ "$LEDGER_ROWS" != "1" ]]; then
   echo "ERROR: Expected 1 rendered ledger row, got: $LEDGER_ROWS" >&2
+  exit 1
+fi
+PROG_COUNT="$(ab_eval "document.querySelectorAll('#ledger-categories-list progress.category-progress').length")"
+if [[ "$PROG_COUNT" -lt 1 ]]; then
+  echo "ERROR: Expected >= 1 category progress bar, got: $PROG_COUNT" >&2
   exit 1
 fi
 
@@ -184,11 +206,39 @@ if [[ "$MOBILE_OK" != "true" ]]; then
   exit 1
 fi
 
-echo "[e2e] Checking browser page errors..."
+echo "[e2e] Verifying native <dialog role=\"alertdialog\"> document delete..."
+ab set viewport 1280 800 >/dev/null
+ab click "#documents-list .doc-item" >/dev/null
+ab wait 300 >/dev/null
+ab click "#preview-delete" >/dev/null
+ab wait 200 >/dev/null
+DIALOG_OPEN="$(ab_eval "String(document.getElementById('confirm-dialog').open)")"
+if [[ "$DIALOG_OPEN" != "true" ]]; then
+  echo "ERROR: Expected confirm-dialog to be open, got: $DIALOG_OPEN" >&2
+  exit 1
+fi
+ab click "#confirm-dialog-confirm" >/dev/null
+ab wait 400 >/dev/null
+REMAINING_DOCS="$(ab_eval "document.querySelectorAll('#documents-list .doc-item').length")"
+if [[ "$REMAINING_DOCS" != "0" ]]; then
+  echo "ERROR: Expected 0 documents after confirm delete, got: $REMAINING_DOCS" >&2
+  exit 1
+fi
+
+echo "[e2e] Checking browser console & page errors before session lock..."
 PAGE_ERRORS="$(ab errors || true)"
 if [[ -n "${PAGE_ERRORS// /}" ]] && [[ "$PAGE_ERRORS" != "[]" ]] && [[ "$PAGE_ERRORS" != *"No errors"* ]]; then
   echo "ERROR: Browser reported page errors:" >&2
   echo "$PAGE_ERRORS" >&2
+  exit 1
+fi
+
+echo "[e2e] Verifying session lock button..."
+ab click "#btn-lock" >/dev/null
+ab wait 400 >/dev/null
+LOCKED_TEXT="$(ab_eval "document.body.textContent")"
+if [[ "$LOCKED_TEXT" != *"verrouillé"* ]]; then
+  echo "ERROR: Expected locked screen after clicking Verrouiller, got: $LOCKED_TEXT" >&2
   exit 1
 fi
 

@@ -10,12 +10,16 @@ import pytest
 
 from vaultdesk.domain import (
     ExtractedDeadline,
+    IcsDeadlineInput,
     Money,
     classify_deadline,
+    escape_ics_text,
     extract_deadlines,
     extract_invoice_total,
+    fold_ics_line,
     neutralize_csv_cell,
     parse_money,
+    render_deadlines_ics,
     sanitize_display_filename,
     sanitize_fts5_query,
 )
@@ -364,3 +368,47 @@ class TestDeadlinesAndInvoices:
 
         with pytest.raises(ValueError):
             classify_deadline(today, today, soon_days=-1)
+
+
+class TestIcsExport:
+    def test_escape_ics_text_escapes_special_chars_and_strips_controls(self) -> None:
+        raw = "Facture; EDF, 2026\\ref\r\nLigne 2\x00\x07"
+        assert escape_ics_text(raw) == r"Facture\; EDF\, 2026\\ref\nLigne 2"
+
+    def test_fold_ics_line_respects_75_octet_utf8_limit(self) -> None:
+        long_line = "SUMMARY:" + ("é" * 50)
+        folded = fold_ics_line(long_line)
+        segments = folded.split("\r\n")
+        assert len(segments) > 1
+        assert all(len(seg.encode("utf-8")) <= 75 for seg in segments)
+        assert all(seg.startswith(" ") for seg in segments[1:])
+        # Unfolding recovers exact original line
+        unfolded = segments[0] + "".join(seg[1:] for seg in segments[1:])
+        assert unfolded == long_line
+
+    def test_render_deadlines_ics_crlf_and_vevent_fields(self) -> None:
+        ics = render_deadlines_ics(
+            [
+                IcsDeadlineInput(
+                    deadline_id=7,
+                    due_date="2026-12-20",
+                    label="À payer; gaz, eau\\2026\nUrgent",
+                    kind="payment",
+                    urgency="due_soon",
+                    source_excerpt="Montant; 50,00 EUR",
+                    created_at="2026-11-30T01:02:03+00:00",
+                )
+            ]
+        )
+        assert "\r\n" in ics
+        assert "\n" not in ics.replace("\r\n", "")
+        assert ics.endswith("\r\n")
+        assert "BEGIN:VCALENDAR\r\n" in ics
+        assert "BEGIN:VEVENT\r\n" in ics
+        assert "UID:deadline-7@vaultdesk.local\r\n" in ics
+        assert "DTSTAMP:20261130T010203Z\r\n" in ics
+        assert "DTSTART;VALUE=DATE:20261220\r\n" in ics
+        assert "DTEND;VALUE=DATE:20261221\r\n" in ics
+        assert r"SUMMARY:À payer\; gaz\, eau\\2026\nUrgent" in ics
+        assert "END:VEVENT\r\n" in ics
+        assert "END:VCALENDAR\r\n" in ics

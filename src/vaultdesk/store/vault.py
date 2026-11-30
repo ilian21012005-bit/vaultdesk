@@ -34,8 +34,10 @@ from vaultdesk.crypto import (
 )
 from vaultdesk.domain import (
     DeadlineUrgency,
+    IcsDeadlineInput,
     classify_deadline,
     neutralize_csv_cell,
+    render_deadlines_ics,
     sanitize_display_filename,
     sanitize_fts5_query,
 )
@@ -177,6 +179,18 @@ class LedgerRecord:
     category: str
     memo: str
     created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerCategorySummary:
+    """Exact integer-cent income/expense totals grouped by (currency, category)."""
+
+    currency: str
+    category: str
+    income_cents: int
+    expenses_cents: int
+    net_cents: int
+    entry_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -1237,6 +1251,54 @@ class VaultStore:
             totals[cur] = totals.get(cur, 0) + int(row["amount_cents"])
         return totals
 
+    def ledger_category_summary(
+        self, *, currency: str | None = None
+    ) -> list[LedgerCategorySummary]:
+        """Return exact cent-accurate income/expense totals grouped by (currency, category)."""
+        self._ensure_open()
+        if currency is not None and currency.strip():
+            rows = self._conn.execute(
+                """
+                SELECT currency, category, amount_cents
+                FROM ledger_entries
+                WHERE currency = ?
+                """,
+                (currency.strip().upper(),),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT currency, category, amount_cents
+                FROM ledger_entries
+                """
+            ).fetchall()
+
+        buckets: dict[tuple[str, str], list[int]] = {}
+        for row in rows:
+            cur = str(row["currency"])
+            cat = str(row["category"]).strip() or "uncategorized"
+            amt = int(row["amount_cents"])
+            bucket = buckets.setdefault((cur, cat), [0, 0, 0])
+            if amt >= 0:
+                bucket[0] += amt
+            else:
+                bucket[1] += -amt
+            bucket[2] += 1
+
+        summaries = [
+            LedgerCategorySummary(
+                currency=cur,
+                category=cat,
+                income_cents=income,
+                expenses_cents=expenses,
+                net_cents=income - expenses,
+                entry_count=count,
+            )
+            for (cur, cat), (income, expenses, count) in buckets.items()
+        ]
+        summaries.sort(key=lambda s: (s.currency, -s.expenses_cents, -s.income_cents, s.category))
+        return summaries
+
     def overview_stats(self, *, today: date | None = None) -> dict[str, object]:
         """Return lightweight dashboard counts and totals without scanning extracted_text."""
         self._ensure_open()
@@ -1390,6 +1452,24 @@ class VaultStore:
             pinned_audit_seq=audit_res.pinned_seq,
             uncommitted_tail=audit_res.uncommitted_tail,
         )
+
+    def export_deadlines_ics(self, *, include_done: bool = False) -> str:
+        """Export deadlines as an RFC 5545 VCALENDAR string with CRLF line endings."""
+        self._ensure_open()
+        deadlines = self.list_deadlines(include_done=include_done)
+        items = [
+            IcsDeadlineInput(
+                deadline_id=d.id,
+                due_date=d.due_date,
+                label=d.label,
+                kind=d.kind,
+                urgency=d.urgency,
+                source_excerpt=d.source_excerpt,
+                created_at=d.created_at,
+            )
+            for d in deadlines
+        ]
+        return render_deadlines_ics(items)
 
     def export_ledger_csv(self) -> str:
         """Export ledger entries to CSV with formula neutralization on every text cell."""

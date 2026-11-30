@@ -492,6 +492,16 @@ def test_static_app_js_has_zero_innerhtml() -> None:
     assert "outerHTML" not in app_js
     assert "insertAdjacentHTML" not in app_js
     assert "document.write" not in app_js
+    assert "window.confirm" not in app_js
+    assert ".style." not in app_js
+
+    index_html = Path("src/vaultdesk/web/static/index.html").read_text(encoding="utf-8")
+    assert "style=" not in index_html.lower()
+    assert "onclick=" not in index_html.lower()
+    assert "onload=" not in index_html.lower()
+    assert "onerror=" not in index_html.lower()
+    assert "https://" not in index_html.lower()
+    assert "http://" not in index_html.lower()
 
 
 def test_safe_ascii_attachment_filename() -> None:
@@ -511,4 +521,155 @@ def test_safe_ascii_attachment_filename() -> None:
     assert truncated.endswith(".pdf")
     assert safe_ascii_attachment_filename("a" * 25, max_len=10) == "a" * 10
     assert safe_ascii_attachment_filename("a." + "x" * 20, max_len=10) == ("a." + "x" * 20)[:10]
+    assert len("ab.123456789") > 10
     assert safe_ascii_attachment_filename("ab.123456789", max_len=10) == "ab.1234567"
+
+
+def test_export_deadlines_ics_auth_filtering_and_rfc5545_compliance(web_ctx) -> None:
+    store, auth_state, client = web_ctx
+
+    # Unauthenticated request rejected
+    assert client.get("/api/export/deadlines.ics").status_code == 401
+
+    headers = _authenticate(client, auth_state)
+
+    store.add_document(
+        raw_bytes=b"invoice-with-deadlines",
+        filename="contrat.txt",
+        mime_type="text/plain",
+        extracted_text="contrat",
+        tags=["energie"],
+        deadlines=[
+            (
+                "2026-12-20",
+                "Facture; EDF, 2026\\lot\nSuite\r\nInjection:FAKE",
+                "payment",
+                "A payer avant le 2026-12-20; ref, 123",
+            ),
+            ("2026-11-01", "Echeance terminee", "renewal", "2026-11-01"),
+        ],
+    )
+    deadlines = store.list_deadlines(include_done=True)
+    done_item = next(d for d in deadlines if d.label == "Echeance terminee")
+    assert store.mark_deadline_done(done_item.id) is True
+
+    resp = client.get("/api/export/deadlines.ics")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "text/calendar; charset=utf-8"
+    assert resp.headers["content-disposition"] == 'attachment; filename="vaultdesk-deadlines.ics"'
+    _assert_security_headers(resp.headers)
+
+    ics_text = resp.text
+    assert "\n" not in ics_text.replace("\r\n", "")
+    assert ics_text.startswith("BEGIN:VCALENDAR\r\n")
+    assert ics_text.endswith("END:VCALENDAR\r\n")
+    assert ics_text.count("BEGIN:VEVENT\r\n") == 1
+    assert "Echeance terminee" not in ics_text
+    assert "DTSTART;VALUE=DATE:20261220\r\n" in ics_text
+    assert "DTEND;VALUE=DATE:20261221\r\n" in ics_text
+
+    # Unfold lines per RFC 5545 to verify escaped text without raw CRLF injection
+    unfolded = ics_text.replace("\r\n ", "")
+    assert r"SUMMARY:Facture\; EDF\, 2026\\lot\nSuite\nInjection:FAKE" in unfolded
+    assert "\r\nInjection:FAKE" not in ics_text
+    for line in ics_text.split("\r\n"):
+        assert len(line.encode("utf-8")) <= 75
+
+    # Mark remaining deadline done -> valid empty calendar
+    active_item = next(d for d in deadlines if d.id != done_item.id)
+    assert client.post(f"/api/deadlines/{active_item.id}/done", headers=headers).status_code == 200
+    resp_empty = client.get("/api/export/deadlines.ics")
+    assert resp_empty.status_code == 200
+    assert resp_empty.text.count("BEGIN:VEVENT") == 0
+    assert "BEGIN:VCALENDAR\r\n" in resp_empty.text
+    assert "END:VCALENDAR\r\n" in resp_empty.text
+
+
+def test_ledger_summary_exact_cent_category_breakdown(web_ctx) -> None:
+    store, auth_state, client = web_ctx
+
+    assert client.get("/api/ledger/summary").status_code == 401
+    _authenticate(client, auth_state)
+
+    store.add_ledger_entry("2026-10-01", "EDF", -8450, "EUR", category="energie")
+    store.add_ledger_entry("2026-10-05", "Engie", -1550, "EUR", category="energie")
+    store.add_ledger_entry("2026-10-10", "EDF Remb", 2000, "EUR", category="energie")
+    store.add_ledger_entry("2026-10-12", "Client ACME", 250000, "EUR", category="revenus")
+    store.add_ledger_entry("2026-10-15", "Cloud Host", -4999, "USD", category="infra")
+
+    r_summary = client.get("/api/ledger/summary")
+    assert r_summary.status_code == 200
+    _assert_security_headers(r_summary.headers)
+    data = r_summary.json()
+
+    assert data["totals"]["EUR"]["cents"] == 242000
+    assert data["totals"]["USD"]["cents"] == -4999
+    assert data["currency_totals"]["EUR"] == {
+        "income_cents": 252000,
+        "income_formatted": "2520.00 EUR",
+        "expenses_cents": 10000,
+        "expenses_formatted": "100.00 EUR",
+        "net_cents": 242000,
+        "net_formatted": "2420.00 EUR",
+    }
+
+    by_key = {(c["currency"], c["category"]): c for c in data["categories"]}
+    assert by_key[("EUR", "energie")] == {
+        "currency": "EUR",
+        "category": "energie",
+        "income_cents": 2000,
+        "income_formatted": "20.00 EUR",
+        "expenses_cents": 10000,
+        "expenses_formatted": "100.00 EUR",
+        "net_cents": -8000,
+        "net_formatted": "-80.00 EUR",
+        "entry_count": 3,
+    }
+    assert by_key[("EUR", "revenus")]["income_cents"] == 250000
+    assert by_key[("EUR", "revenus")]["expenses_cents"] == 0
+    assert by_key[("USD", "infra")]["expenses_cents"] == 4999
+
+    # Filtered by currency
+    r_usd = client.get("/api/ledger/summary", params={"currency": "usd"})
+    assert r_usd.status_code == 200
+    assert [c["currency"] for c in r_usd.json()["categories"]] == ["USD"]
+    assert list(r_usd.json()["totals"].keys()) == ["USD"]
+
+    # Enriched /api/ledger also carries categories & currency_totals
+    r_ledger = client.get("/api/ledger")
+    assert r_ledger.status_code == 200
+    assert len(r_ledger.json()["categories"]) == 3
+    assert "EUR" in r_ledger.json()["currency_totals"]
+
+
+def test_session_lock_invalidates_cookie_and_csrf_token(web_ctx) -> None:
+    _, auth_state, client = web_ctx
+
+    # Unauthenticated lock rejected
+    assert client.post("/api/session/lock", headers={"Origin": TEST_BASE_URL}).status_code == 401
+
+    headers = _authenticate(client, auth_state)
+    old_session_token = auth_state.session_token
+    old_csrf_token = auth_state.csrf_token
+
+    # Missing CSRF rejected
+    r_no_csrf = client.post("/api/session/lock", headers={"Origin": TEST_BASE_URL})
+    assert r_no_csrf.status_code == 403
+
+    # Valid lock succeeds
+    r_lock = client.post("/api/session/lock", headers=headers)
+    assert r_lock.status_code == 200
+    assert r_lock.json() == {"locked": True}
+    _assert_security_headers(r_lock.headers)
+
+    assert auth_state.locked is True
+    assert auth_state.verify_session_cookie(old_session_token) is False
+    assert auth_state.verify_csrf_token(old_csrf_token) is False
+
+    # Subsequent API and root requests fail with 401 (even if manually replaying old cookie/CSRF)
+    client.cookies.set(auth_state.cookie_name, old_session_token)
+    assert client.get("/api/overview").status_code == 401
+    r_root = client.get("/")
+    assert r_root.status_code == 401
+    assert "verrouillé" in r_root.text
+    assert client.post("/api/verify", headers=headers).status_code == 401

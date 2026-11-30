@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,6 +9,8 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body>
+  <a href="#main-content" class="skip-link">Aller au contenu principal</a>
+
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
@@ -22,17 +24,29 @@
         <span id="vault-status-pill" class="status-pill status-neutral" aria-live="polite">
           Chargement…
         </span>
-        <button id="btn-verify" type="button" class="btn btn-secondary">
+        <button
+          id="btn-theme"
+          type="button"
+          class="btn btn-ghost btn-sm"
+          aria-pressed="false"
+          aria-label="Basculer entre le thème sombre et le thème clair"
+        >
+          Thème clair
+        </button>
+        <button id="btn-verify" type="button" class="btn btn-secondary btn-sm">
           Vérifier l'intégrité
         </button>
-        <a id="btn-export-csv" href="/api/export/ledger.csv" class="btn btn-primary">
+        <a id="btn-export-csv" href="/api/export/ledger.csv" class="btn btn-primary btn-sm">
           Exporter CSV
         </a>
+        <button id="btn-lock" type="button" class="btn btn-danger btn-sm">
+          Verrouiller
+        </button>
       </div>
     </div>
   </header>
 
-  <main class="container" role="main">
+  <main id="main-content" class="container" role="main" tabindex="-1">
     <section class="kpi-grid" aria-label="Indicateurs du coffre">
       <article class="kpi-card">
         <span class="kpi-label">Documents</span>
@@ -113,16 +127,21 @@
               <span class="muted small">PDF, Markdown, TXT, CSV, OFX · max 25 Mio</span>
             </div>
             <div class="upload-controls">
-              <label class="file-dropzone" for="upload-file">
+              <label id="upload-dropzone" class="file-dropzone" for="upload-file">
                 <input
                   id="upload-file"
                   name="file"
                   type="file"
                   accept=".pdf,.md,.markdown,.txt,.csv,.ofx,.qfx"
-                  required
                 >
-                <span id="upload-file-label">Choisir un fichier ou glisser-déposer</span>
+                <span class="dropzone-content">
+                  <span id="upload-file-label" class="dropzone-title">
+                    Choisir un fichier ou glisser-déposer
+                  </span>
+                  <span id="upload-file-meta" class="dropzone-meta" hidden></span>
+                </span>
               </label>
+              <label for="upload-tags" class="sr-only">Tags du document</label>
               <input
                 id="upload-tags"
                 name="tags"
@@ -181,10 +200,15 @@
     >
       <div class="panel-header">
         <h2>Échéances &amp; rappels</h2>
-        <label class="toggle-label">
-          <input id="toggle-done-deadlines" type="checkbox">
-          <span>Afficher les échéances terminées</span>
-        </label>
+        <div class="panel-actions">
+          <label class="toggle-label">
+            <input id="toggle-done-deadlines" type="checkbox">
+            <span>Afficher les échéances terminées</span>
+          </label>
+          <a id="btn-export-ics" href="/api/export/deadlines.ics" class="btn btn-secondary btn-sm">
+            Exporter .ics
+          </a>
+        </div>
       </div>
       <div id="deadlines-state" class="state-banner" hidden></div>
       <div id="deadlines-list" class="card-list" aria-live="polite"></div>
@@ -201,6 +225,17 @@
         <h2>Journal financier</h2>
         <div id="ledger-totals-bar" class="chip-row"></div>
       </div>
+
+      <section id="ledger-breakdown-card" class="card breakdown-card" aria-labelledby="breakdown-title">
+        <div class="breakdown-header">
+          <div>
+            <h3 id="breakdown-title">Répartition par catégorie</h3>
+            <p class="muted small">Totaux exacts en centimes par devise et catégorie</p>
+          </div>
+          <div id="ledger-currency-totals" class="chip-row"></div>
+        </div>
+        <div id="ledger-categories-list" class="breakdown-list" aria-live="polite"></div>
+      </section>
 
       <form id="ledger-form" class="card ledger-form">
         <h3>Nouvelle écriture</h3>
@@ -288,6 +323,28 @@
       </div>
     </section>
   </main>
+
+  <dialog
+    id="confirm-dialog"
+    class="confirm-dialog"
+    role="alertdialog"
+    aria-modal="true"
+    aria-labelledby="confirm-dialog-title"
+    aria-describedby="confirm-dialog-message"
+  >
+    <div class="dialog-body">
+      <h2 id="confirm-dialog-title">Confirmer la suppression</h2>
+      <p id="confirm-dialog-message" class="dialog-message"></p>
+      <div class="dialog-actions">
+        <button id="confirm-dialog-cancel" type="button" class="btn btn-secondary">
+          Annuler
+        </button>
+        <button id="confirm-dialog-confirm" type="button" class="btn btn-danger">
+          Supprimer définitivement
+        </button>
+      </div>
+    </div>
+  </dialog>
 
   <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
 </body>
