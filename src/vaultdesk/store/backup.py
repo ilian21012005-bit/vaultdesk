@@ -774,6 +774,8 @@ def verify_encrypted_backup(
                         max_members=max_members,
                         max_uncompressed_bytes=max_uncompressed_bytes,
                     )
+                while bounded_gz.read(_READ_CHUNK_BYTES):
+                    pass
     except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
         raise VaultIntegrityError(f"Corrupted or invalid backup archive: {exc}") from exc
     finally:

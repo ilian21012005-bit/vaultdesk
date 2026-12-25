@@ -946,8 +946,9 @@ def test_export_backup_streaming_cleanup_and_sanitized_500(
     assert resp.headers["cache-control"] == "no-store"
     assert resp.headers["x-content-type-options"] == "nosniff"
     _assert_security_headers(resp.headers)
-    assert len(created_dirs) == 1
-    assert not created_dirs[0].exists()
+    web_dirs = [p for p in created_dirs if p.name.startswith("vaultdesk-web-backup-")]
+    assert len(web_dirs) == 1
+    assert all(not p.exists() for p in created_dirs)
 
     archive_file = tmp_path / "streamed.tar.gz"
     archive_file.write_bytes(resp.content)
@@ -964,5 +965,6 @@ def test_export_backup_streaming_cleanup_and_sanitized_500(
     assert "boom-token-999" not in r_err.text
     assert "/secret/internal/path" not in r_err.text
     _assert_security_headers(r_err.headers)
-    assert len(created_dirs) == 2
-    assert not created_dirs[1].exists()
+    web_dirs_after = [p for p in created_dirs if p.name.startswith("vaultdesk-web-backup-")]
+    assert len(web_dirs_after) == 2
+    assert all(not p.exists() for p in created_dirs)
