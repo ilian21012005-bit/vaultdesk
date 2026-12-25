@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Publish built distributions to PyPI via PEP 740 Trusted Publishing"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,6 +38,7 @@ jobs:
         run: uv lock --check
 
       - name: Verify tag matches package version
+        if: github.ref_type == 'tag'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -52,28 +59,42 @@ jobs:
           (cd dist && sha256sum *.whl *.tar.gz > CHECKSUMS.sha256)
           cat dist/CHECKSUMS.sha256
 
-      - name: Upload release artifacts
+      - name: Upload distribution packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-dist
+          name: dist-packages
           path: |
             dist/*.whl
             dist/*.tar.gz
-            dist/CHECKSUMS.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-checksums
+          path: dist/CHECKSUMS.sha256
           if-no-files-found: error
           retention-days: 7
 
   release:
     name: Publish GitHub Release
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download release artifacts
+      - name: Download distribution packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          name: dist-packages
+          path: dist
+
+      - name: Download checksums artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-checksums
           path: dist
 
       - name: Publish GitHub Release
@@ -85,3 +106,26 @@ jobs:
             dist/CHECKSUMS.sha256
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+  publish-pypi:
+    name: Publish to PyPI (PEP 740 Trusted Publishing)
+    needs: build
+    if: (startsWith(github.ref, 'refs/tags/v') && vars.PYPI_TRUSTED_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/vaultdesk
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download distribution packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-packages
+          path: dist
+
+      # Requires a PyPI Trusted Publisher (PEP 740 OIDC) bound to this repository,
+      # the GitHub `pypi` environment, and repository variable PYPI_TRUSTED_PUBLISHING=true.
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
