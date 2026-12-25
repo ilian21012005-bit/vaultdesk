@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Atomic Encrypted Backup Restore (`store/backup.py`, `cli/main.py`)**:
+  - Added `restore_encrypted_backup()` to verify archives completely before staging in a temporary sibling directory, rejecting symlinks, non-empty/non-directory targets, path traversal, and unexpected members, and atomically moving the restored vault into place with POSIX `0700`/`0600` permissions.
+  - Added CLI command `vaultdesk restore-backup <archive> --target <dir> [--json]`.
+- **Release Workflow (`.github/workflows/release.yml`)**:
+  - Added tag-triggered (`v*`) GitHub Release workflow with SHA-pinned Actions, least-privilege permissions (`contents: read` globally, `contents: write` on `release` only), wheel + sdist build, tag/version parity check, and `CHECKSUMS.sha256`.
+
+### Security
+- **Streaming Web Backup Export & Sanitized 500 (`web/server.py`)**:
+  - Switched `GET /api/export/backup.tar.gz` from reading the whole archive into memory to streaming via `FileResponse` with a `BackgroundTask` cleaning up the temporary directory, and replaced raw `str(exc)` in HTTP 500 responses with a generic error message.
+
 ## [0.3.0] - 2026-12-25
 
 ### Security

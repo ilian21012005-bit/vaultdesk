@@ -33,6 +33,7 @@ from vaultdesk.store import (
     append_audit_entry,
     create_encrypted_backup,
     hash_audit_payload,
+    restore_encrypted_backup,
     verify_encrypted_backup,
 )
 
@@ -1511,3 +1512,178 @@ def test_rotate_passphrase_rejects_oversized_key_manifest(tmp_path: Path) -> Non
         key_path.write_bytes(b"{" + b" " * (1024 * 1024 + 64) + b"}")
         with pytest.raises(VaultError, match="Failed to rotate passphrase"):
             store.rotate_passphrase(_PASS, "new-pass-456")
+
+
+def test_restore_encrypted_backup_round_trip_and_permissions(tmp_path: Path) -> None:
+    src_vault = tmp_path / "src_vault"
+    secret_payload = b"RESTORE_ROUND_TRIP_SECRET_BYTES_2026"
+    with _init_fast(src_vault) as store:
+        doc = store.add_document(
+            raw_bytes=secret_payload,
+            filename="contrat_assurance.pdf",
+            mime_type="application/pdf",
+            extracted_text="Contrat assurance habitation echeance 2027-01-15",
+            tags=("assurance", "maison"),
+            amount_cents=24900,
+            currency="EUR",
+            deadlines=(("2027-01-15", "Renouvellement assurance", "renewal", "2027-01-15"),),
+        )
+        store.add_ledger_entry(
+            entry_date="2026-12-01",
+            payee="Assureur Alpha",
+            amount_cents=-24900,
+            currency="EUR",
+            category="insurance",
+        )
+        expected_gen = store.generation
+
+    archive_path = tmp_path / "vault.tar.gz"
+    backup_info = create_encrypted_backup(src_vault, archive_path)
+    verified = verify_encrypted_backup(archive_path)
+    assert verified["ok"] is True
+
+    # Restore into a non-existent nested target directory
+    restored_vault = tmp_path / "nested" / "restored_vault"
+    restored_info = restore_encrypted_backup(archive_path, restored_vault)
+    assert restored_info["ok"] is True
+    assert restored_info["target"] == str(restored_vault)
+    assert restored_info["archive_sha256"] == backup_info["sha256"]
+    assert restored_info["file_count"] == backup_info["file_count"]
+    assert not (restored_vault / BACKUP_MANIFEST_FILENAME).exists()
+
+    # Check strict POSIX permissions (0700 on dirs, 0600 on files)
+    if os.name == "posix":
+        assert stat.S_IMODE(restored_vault.stat().st_mode) == 0o700
+        assert stat.S_IMODE((restored_vault / "blobs").stat().st_mode) == 0o700
+        for item in restored_vault.rglob("*"):
+            if item.is_file():
+                assert stat.S_IMODE(item.stat().st_mode) == 0o600
+            elif item.is_dir():
+                assert stat.S_IMODE(item.stat().st_mode) == 0o700
+
+    # Open restored vault and verify search, blob read, ledger, deadlines, and audit chain
+    with VaultStore.open_vault(restored_vault, _PASS) as reopened:
+        assert reopened.generation == expected_gen
+        report = reopened.verify()
+        assert report.ok is True
+        assert report.documents_checked == 1
+        assert report.blobs_checked == 1
+        assert reopened.read_document_bytes(doc.id) == secret_payload
+        hits = reopened.search_documents("assurance habitation")
+        assert len(hits) == 1
+        assert hits[0].document.id == doc.id
+        assert reopened.ledger_summary() == {"EUR": -24900}
+        assert len(reopened.list_deadlines()) == 1
+
+    # Restore into an existing empty directory also succeeds
+    empty_dir = tmp_path / "empty_restore"
+    empty_dir.mkdir(mode=0o755)
+    assert restore_encrypted_backup(archive_path, empty_dir)["ok"] is True
+    if os.name == "posix":
+        assert stat.S_IMODE(empty_dir.stat().st_mode) == 0o700
+    with VaultStore.open_vault(empty_dir, _PASS) as reopened_empty:
+        assert reopened_empty.verify().ok is True
+
+
+def test_restore_encrypted_backup_rejects_tampered_non_empty_symlinks_and_toctou(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vaultdesk.store.backup as backup_mod
+
+    src_vault = tmp_path / "src_vault"
+    with _init_fast(src_vault) as store:
+        store.add_document(b"hello-restore", "note.txt", "text/plain", "hello restore")
+
+    good = tmp_path / "good.tar.gz"
+    create_encrypted_backup(src_vault, good)
+
+    # 1. Tampered archive fails before creating target or its missing parent
+    tampered = tmp_path / "tampered.tar.gz"
+    raw = bytearray(good.read_bytes())
+    raw[-1] ^= 0xFF
+    tampered.write_bytes(bytes(raw))
+    untouched = tmp_path / "missing_parent" / "target"
+    with pytest.raises(VaultIntegrityError):
+        restore_encrypted_backup(tampered, untouched)
+    assert not untouched.exists()
+    assert not untouched.parent.exists()
+
+    # 2. Archive containing traversal path or symlink member rejected
+    evil_arc = tmp_path / "evil-traversal.tar.gz"
+    with tarfile.open(good, "r:gz") as src_tf, tarfile.open(evil_arc, "w:gz") as dst_tf:
+        for m in src_tf.getmembers():
+            fh = src_tf.extractfile(m)
+            dst_tf.addfile(m, io.BytesIO(fh.read() if fh is not None else b""))
+        trav = tarfile.TarInfo(name="../escape.txt")
+        trav_data = b"pwned"
+        trav.size = len(trav_data)
+        dst_tf.addfile(trav, io.BytesIO(trav_data))
+    evil_target = tmp_path / "evil_target"
+    with pytest.raises(VaultIntegrityError):
+        restore_encrypted_backup(evil_arc, evil_target)
+    assert not evil_target.exists()
+    assert not (tmp_path / "escape.txt").exists()
+
+    # 3. Non-empty target directory rejected without disturbing existing content
+    non_empty = tmp_path / "non_empty"
+    non_empty.mkdir()
+    sentinel = non_empty / "keep.txt"
+    sentinel.write_text("do-not-touch", encoding="utf-8")
+    with pytest.raises(VaultError, match="not empty"):
+        restore_encrypted_backup(good, non_empty)
+    assert sentinel.read_text(encoding="utf-8") == "do-not-touch"
+
+    # 4. Regular file target rejected
+    file_target = tmp_path / "file_target"
+    file_target.write_text("existing-file", encoding="utf-8")
+    with pytest.raises(VaultError, match="not a directory"):
+        restore_encrypted_backup(good, file_target)
+
+    # 5. Symlink target, dangling symlink target, symlink ancestor, and symlink archive rejected
+    real_empty = tmp_path / "real_empty"
+    real_empty.mkdir()
+    sym_target = tmp_path / "sym_target"
+    sym_target.symlink_to(real_empty)
+    with pytest.raises(VaultError, match="symlink"):
+        restore_encrypted_backup(good, sym_target)
+
+    dangling_target = tmp_path / "dangling_target"
+    dangling_target.symlink_to(tmp_path / "does_not_exist")
+    with pytest.raises(VaultError, match="symlink"):
+        restore_encrypted_backup(good, dangling_target)
+
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_empty)
+    with pytest.raises(VaultError, match="symlink"):
+        restore_encrypted_backup(good, sym_parent / "child")
+
+    sym_archive = tmp_path / "sym_archive.tar.gz"
+    sym_archive.symlink_to(good)
+    with pytest.raises(VaultError, match="symlink"):
+        restore_encrypted_backup(sym_archive, tmp_path / "from_sym")
+
+    # 6. Invalid relative dot target rejected
+    with pytest.raises(VaultError, match="Invalid restore target"):
+        restore_encrypted_backup(good, Path("."))
+
+    # 7. TOCTOU: archive changing between verify and extract aborts and cleans up staging dir
+    toctou_parent = tmp_path / "toctou_parent"
+    toctou_parent.mkdir()
+    toctou_target = toctou_parent / "restored"
+    real_verify = backup_mod.verify_encrypted_backup
+
+    def _swap_after_verify(archive: Path, **kwargs):
+        res = real_verify(archive, **kwargs)
+        mutated = bytearray(archive.read_bytes())
+        mutated[-1] ^= 0x01
+        archive.write_bytes(bytes(mutated))
+        return res
+
+    swappable = tmp_path / "swappable.tar.gz"
+    swappable.write_bytes(good.read_bytes())
+    monkeypatch.setattr(backup_mod, "verify_encrypted_backup", _swap_after_verify)
+    with pytest.raises(VaultIntegrityError, match="changed during restore"):
+        restore_encrypted_backup(swappable, toctou_target)
+    assert not toctou_target.exists()
+    assert list(toctou_parent.iterdir()) == []

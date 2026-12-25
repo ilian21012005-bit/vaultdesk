@@ -14,6 +14,7 @@ from vaultdesk.store.backup import (
     BACKUP_FORMAT_VERSION,
     BACKUP_MANIFEST_FILENAME,
     create_encrypted_backup,
+    restore_encrypted_backup,
     verify_encrypted_backup,
 )
 from vaultdesk.store.vault import (
@@ -60,6 +61,7 @@ __all__ = [
     "append_audit_entry",
     "create_encrypted_backup",
     "hash_audit_payload",
+    "restore_encrypted_backup",
     "verify_audit_log",
     "verify_encrypted_backup",
 ]

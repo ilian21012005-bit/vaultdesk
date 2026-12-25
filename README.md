@@ -79,9 +79,10 @@ uv run vaultdesk search "invoice utilities"
 # 4. Check upcoming/overdue deadlines
 uv run vaultdesk due
 
-# 5. Create and verify a portable encrypted backup (.tar.gz)
+# 5. Create, verify, and restore a portable encrypted backup (.tar.gz)
 uv run vaultdesk backup --output ~/Backups/vaultdesk-backup.tar.gz
 uv run vaultdesk verify-backup ~/Backups/vaultdesk-backup.tar.gz
+uv run vaultdesk restore-backup ~/Backups/vaultdesk-backup.tar.gz --target ~/RestoredVault
 
 # 6. Launch the local Web UI (prints a one-time authenticated URL)
 uv run vaultdesk serve --open
@@ -101,6 +102,7 @@ uv run vaultdesk serve --open
 - `vaultdesk export --format csv [--output FILE]` — Export ledger CSV with spreadsheet formula neutralization.
 - `vaultdesk backup --output PATH [--json]` — Create a deterministic `0600` encrypted `.tar.gz` backup with SHA-256 `backup-manifest.json`.
 - `vaultdesk verify-backup PATH [--json]` — Safely verify an encrypted backup archive without extracting files to disk.
+- `vaultdesk restore-backup PATH --target DIR [--json]` — Verify and atomically restore an encrypted backup archive into a new or empty directory (`0700`/`0600`).
 - `vaultdesk verify` — Verify SQLite integrity, sealed snapshot HMAC/AAD, every encrypted blob SHA-256, and the entire audit chain.
 - `vaultdesk rotate-passphrase` — Atomically re-wrap the vault key manifest under a new passphrase.
 - `vaultdesk serve [--port 0] [--open]` — Start the on-demand `127.0.0.1` web server.
