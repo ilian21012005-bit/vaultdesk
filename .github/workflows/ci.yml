@@ -55,6 +55,18 @@ jobs:
       - name: Run pytest
         run: uv run pytest -v
 
+      - name: Build wheel and smoke-test isolated install
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          uv build --wheel --out-dir "${tmp_dir}/dist"
+          wheel_path="$(ls "${tmp_dir}/dist/"*.whl)"
+          uv venv --python 3.14 "${tmp_dir}/venv"
+          uv pip install --python "${tmp_dir}/venv/bin/python" "${wheel_path}"
+          "${tmp_dir}/venv/bin/python" -c "import vaultdesk, vaultdesk.store, vaultdesk.cli.main; print(vaultdesk.__version__)"
+          "${tmp_dir}/venv/bin/vaultdesk" --version
+
   secrets-scan:
     name: Gitleaks Secret Scan
     runs-on: ubuntu-latest

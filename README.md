@@ -96,6 +96,9 @@ uv run vaultdesk serve --open
 
 - `vaultdesk init` — Initialize an encrypted vault with Argon2id key wrapping.
 - `vaultdesk ingest <file> [--tag TAG] [--currency EUR]` — Deduplicate (SHA-256), extract text/deadlines/invoice totals/transactions, and seal into the vault.
+- `vaultdesk edit-doc <doc_id> [--title TITLE] [--tags TAG1,TAG2] [--amount AMOUNT] [--currency CCY] [--json]` — Update document metadata, sync FTS5, and seal a new snapshot generation.
+- `vaultdesk delete-doc <doc_id> --yes [--json]` — Permanently delete a document and remove its unreferenced encrypted blob (refuses without `--yes`).
+- `vaultdesk stats [--json]` — Display verified vault statistics (documents, total size, transactions, upcoming/overdue deadlines, ledger totals, and audit log status).
 - `vaultdesk search <query> [--tag TAG]` — Full-text BM25 search with hostile FTS5 query sanitization.
 - `vaultdesk due [--all] [--notify]` — List deadlines with urgency classification (`overdue`, `due_soon`, `upcoming`) and optional `notify-send` alerts.
 - `vaultdesk ledger [--currency CCY]` / `vaultdesk ledger add ...` — Track multi-currency entries in exact cents.

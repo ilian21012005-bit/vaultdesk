@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Atomic Encrypted Backup Restore (`store/backup.py`, `cli/main.py`)**:
   - Added `restore_encrypted_backup()` to verify archives completely before staging in a temporary sibling directory, rejecting symlinks, non-empty/non-directory targets, path traversal, and unexpected members, and atomically moving the restored vault into place with POSIX `0700`/`0600` permissions.
   - Added CLI command `vaultdesk restore-backup <archive> --target <dir> [--json]`.
+- **CLI Parity (`cli/main.py`, `store/vault.py`)**:
+  - Added `vaultdesk edit-doc <doc_id> [--title TITLE] [--tags TAG1,TAG2] [--amount AMOUNT] [--currency CCY] [--json]` using exact `Decimal` parsing (`parse_money`) and optional `amount_cents`/`currency` updates in `VaultStore.update_document_metadata()` (no schema change).
+  - Added `vaultdesk delete-doc <doc_id> --yes [--json]` (refuses deletion without `--yes`).
+  - Added `vaultdesk stats [--json]` reporting document count, total bytes, transaction count, upcoming/overdue deadlines, cent-exact ledger totals, and verified audit log status.
+- **Modular Store Layout (`store/`)**:
+  - Split `store/vault.py` (1,752 L → 882 L) into cohesive modules: `schema.py`, `records.py`, `io_utils.py`, `document_ops.py`, and `ledger_ops.py`, preserving 100% backwards-compatible imports and exports.
+- **Format Compatibility Tests & CI Wheel Smoke (`tests/test_format_compat.py`, `.github/workflows/ci.yml`)**:
+  - Added tests verifying rejection of unknown/future versions and malformed JSON for `vault.key.json`, `vault.NNNNNNNN.sealed` headers, and `backup-manifest.json`.
+  - Added `uv build --wheel` + isolated venv smoke-import step to CI.
 - **Release Workflow (`.github/workflows/release.yml`)**:
   - Added tag-triggered (`v*`) GitHub Release workflow with SHA-pinned Actions, least-privilege permissions (`contents: read` globally, `contents: write` on `release` only), wheel + sdist build, tag/version parity check, and `CHECKSUMS.sha256`.
 
