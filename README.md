@@ -1,6 +1,7 @@
 # VaultDesk
 
 [![CI](https://github.com/ilian21012005-bit/vaultdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/ilian21012005-bit/vaultdesk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ilian21012005-bit/vaultdesk?label=release)](https://github.com/ilian21012005-bit/vaultdesk/releases/latest)
 [![Python 3.14+](https://img.shields.io/badge/python-3.14%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
