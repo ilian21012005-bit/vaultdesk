@@ -8,6 +8,18 @@
 
 VaultDesk stores your invoices, bank statements (CSV/OFX), PDFs, and Markdown notes inside an authenticated encrypted vault (`AES-256-GCM` + `Argon2id`), indexes them in an **in-memory SQLite FTS5** engine, extracts payment/renewal deadlines automatically, and launches an on-demand hardened `127.0.0.1` web workspace only while you use it.
 
+## Screenshots
+
+> Captured from a real `vaultdesk serve` session populated with 100% synthetic demo data (zero PII).
+
+### Document Vault & Safe Preview
+
+![VaultDesk document vault dashboard with synthetic ACME invoice selected](docs/screenshots/dashboard.png)
+
+### Financial Ledger & Category Breakdown
+
+![VaultDesk financial ledger showing category progress bars and multi-entry table](docs/screenshots/ledger.png)
+
 ---
 
 ## Architecture
