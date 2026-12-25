@@ -1424,3 +1424,90 @@ def test_backup_verify_rejects_gzip_bomb_member_cap_and_bad_blob_magic(tmp_path:
 
     with pytest.raises(VaultIntegrityError, match="invalid magic"):
         verify_encrypted_backup(bad_blob_arc)
+
+
+def test_backup_verify_stops_real_gzip_bomb_and_sparse_before_decompression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gzip
+    from typing import IO, cast
+
+    # 1. Tiny .tar.gz (~65 KiB on disk) carrying a 64 MiB zero-filled member
+    bomb_size = 64 * 1024 * 1024
+    bomb_arc = tmp_path / "bomb-member.tar.gz"
+    zero_chunk = b"\x00" * (1024 * 1024)
+
+    class _ZeroReader(io.RawIOBase):
+        def __init__(self, total: int) -> None:
+            self._rem = total
+
+        def read(self, size: int = -1) -> bytes:
+            if self._rem <= 0:
+                return b""
+            n = self._rem if size < 0 else min(size, self._rem, len(zero_chunk))
+            self._rem -= n
+            return zero_chunk[:n]
+
+    with (
+        gzip.GzipFile(bomb_arc, mode="wb", mtime=0) as gz_fh,
+        tarfile.open(fileobj=gz_fh, mode="w") as tf,
+    ):
+        info = tarfile.TarInfo(name=f"blobs/{'a' * 64}.blob")
+        info.size = bomb_size
+        tf.addfile(info, cast(IO[bytes], _ZeroReader(bomb_size)))
+
+    assert bomb_arc.stat().st_size < 256 * 1024
+
+    decompressed_bytes = 0
+    orig_read = gzip.GzipFile.read
+
+    def _counting_read(self: gzip.GzipFile, size: int = -1) -> bytes:
+        nonlocal decompressed_bytes
+        chunk = orig_read(self, size)
+        decompressed_bytes += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(gzip.GzipFile, "read", _counting_read)
+    with pytest.raises(VaultIntegrityError, match="maximum uncompressed size"):
+        verify_encrypted_backup(bomb_arc, max_uncompressed_bytes=256 * 1024)
+    assert decompressed_bytes < 512 * 1024
+
+    # 2. Stream bomb via giant 4 MiB PAX extended header -> bounded reader aborts immediately
+    pax_bomb_arc = tmp_path / "bomb-pax.tar.gz"
+    pax_payload = b"1000000 comment=" + (b"x" * (4 * 1024 * 1024)) + b"\n"
+    with (
+        gzip.GzipFile(pax_bomb_arc, mode="wb", mtime=0) as gz_fh,
+        tarfile.open(fileobj=gz_fh, mode="w") as tf,
+    ):
+        pax_info = tarfile.TarInfo(name="PaxHeader")
+        pax_info.type = tarfile.XHDTYPE
+        pax_info.size = len(pax_payload)
+        tf.addfile(pax_info, io.BytesIO(pax_payload))
+
+    decompressed_bytes = 0
+    with pytest.raises(VaultIntegrityError, match="maximum uncompressed size"):
+        verify_encrypted_backup(pax_bomb_arc, max_uncompressed_bytes=128 * 1024)
+    assert decompressed_bytes < 256 * 1024
+
+    # 3. Sparse tar member (GNUTYPE_SPARSE) rejected cleanly
+    sparse_arc = tmp_path / "sparse.tar.gz"
+    with (
+        gzip.GzipFile(sparse_arc, mode="wb", mtime=0) as gz_fh,
+        tarfile.open(fileobj=gz_fh, mode="w") as tf,
+    ):
+        sp = tarfile.TarInfo(name="vault.key.json")
+        sp.type = tarfile.GNUTYPE_SPARSE
+        sp.size = 0
+        tf.addfile(sp, io.BytesIO(b""))
+
+    with pytest.raises(VaultIntegrityError, match="Sparse"):
+        verify_encrypted_backup(sparse_arc)
+
+
+def test_rotate_passphrase_rejects_oversized_key_manifest(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        key_path = vault_dir / "vault.key.json"
+        key_path.write_bytes(b"{" + b" " * (1024 * 1024 + 64) + b"}")
+        with pytest.raises(VaultError, match="Failed to rotate passphrase"):
+            store.rotate_passphrase(_PASS, "new-pass-456")

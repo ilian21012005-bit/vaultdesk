@@ -60,11 +60,12 @@ def test_kdf_params_fast_and_dict_roundtrip() -> None:
     "kwargs",
     [
         {"memory_cost": 512},
-        {"memory_cost": 2 * 1024 * 1024},
+        {"memory_cost": 512 * 1024 + 1},
         {"iterations": 0},
-        {"iterations": 65},
+        {"iterations": 17},
         {"lanes": 0},
-        {"lanes": 65},
+        {"lanes": 17},
+        {"memory_cost": 512 * 1024, "iterations": 16},
         {"length": 16},
         {"memory_cost": 1024, "lanes": 256},
         {"memory_cost": True},
@@ -409,9 +410,9 @@ def test_key_manifest_rejects_argon2_dos_upper_bounds() -> None:
     raw = manifest.to_dict()
 
     for field, bad_val in (
-        ("memory_cost", 16 * 1024 * 1024),
-        ("iterations", 1000),
-        ("lanes", 256),
+        ("memory_cost", 512 * 1024 + 1),
+        ("iterations", 17),
+        ("lanes", 17),
     ):
         tampered = dict(raw)
         tampered_kdf = dict(params.to_dict())
@@ -419,3 +420,18 @@ def test_key_manifest_rejects_argon2_dos_upper_bounds() -> None:
         tampered["kdf_params"] = tampered_kdf
         with pytest.raises(CryptoError, match="kdf_params"):
             KeyManifest.from_dict(tampered)
+
+    # Product cap (memory_cost * iterations <= 4 MiB-passes) enforced in manifest
+    tampered_prod = dict(raw)
+    tampered_prod["kdf_params"] = {
+        "memory_cost": 512 * 1024,
+        "iterations": 16,
+        "lanes": 4,
+        "length": 32,
+    }
+    with pytest.raises(CryptoError, match="kdf_params"):
+        KeyManifest.from_dict(tampered_prod)
+
+    # Boundary valid product succeeds
+    valid_boundary = KdfParams(memory_cost=256 * 1024, iterations=16, lanes=4)
+    assert valid_boundary.memory_cost * valid_boundary.iterations == 4 * 1024 * 1024

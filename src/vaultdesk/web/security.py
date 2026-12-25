@@ -41,10 +41,11 @@ def validate_loopback_host(host: str) -> None:
 
 
 def is_valid_host_header(host_header: str | None, allowed_hosts: frozenset[str]) -> bool:
-    """Verify the HTTP Host header matches an exact allowed host:port."""
+    """Verify the HTTP Host header matches an exact allowed host:port (case-insensitive)."""
     if not host_header:
         return False
-    return host_header.strip() in allowed_hosts
+    normalized = host_header.strip().lower()
+    return normalized in {h.lower() for h in allowed_hosts}
 
 
 def is_valid_origin_header(origin_header: str | None, allowed_origins: frozenset[str]) -> bool:

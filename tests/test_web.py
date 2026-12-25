@@ -874,13 +874,23 @@ def test_web_sec_fetch_site_extra_headers_and_corrupt_blob_download_409(web_ctx)
     assert r_ov.headers.get("cross-origin-resource-policy") == "same-origin"
     assert "camera=()" in r_ov.headers.get("permissions-policy", "")
 
-    # Cross-site Sec-Fetch-Site blocked on mutating request
-    r_cross = client.post(
+    # Case-insensitive Host header helper accepts uppercase hostname
+    assert is_valid_host_header("LOCALHOST:41234", frozenset({"localhost:41234"})) is True
+
+    # Cross-site and non-same-origin Sec-Fetch-Site blocked on mutating request
+    for bad_fetch_site in ("cross-site", "same-site", "none"):
+        r_cross = client.post(
+            "/api/verify",
+            headers={**headers, "Sec-Fetch-Site": bad_fetch_site},
+        )
+        assert r_cross.status_code == 403
+        assert "Cross-site" in r_cross.json()["error"]
+
+    r_same_origin = client.post(
         "/api/verify",
-        headers={**headers, "Sec-Fetch-Site": "cross-site"},
+        headers={**headers, "Sec-Fetch-Site": "same-origin"},
     )
-    assert r_cross.status_code == 403
-    assert "Cross-site" in r_cross.json()["error"]
+    assert r_same_origin.status_code == 200
 
     # Corrupt encrypted blob on disk -> download returns 409 Conflict (not 500)
     r_up = client.post(

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -221,7 +222,18 @@ def verify_audit_log(
         )
 
     try:
-        raw_bytes = audit_path.read_bytes()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(audit_path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise VaultIntegrityError(f"Audit log must be a regular file: {audit_path}")
+            chunks: list[bytes] = []
+            while chunk := os.read(fd, 65536):
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+        finally:
+            os.close(fd)
     except OSError as exc:
         raise VaultIntegrityError(f"Unable to read audit log: {exc}") from exc
 

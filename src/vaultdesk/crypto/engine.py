@@ -28,9 +28,10 @@ GCM_TAG_SIZE = 16
 SEAL_MAGIC = b"VD01"
 KEY_MANIFEST_VERSION = 1
 KDF_ALGORITHM = "argon2id"
-MAX_KDF_MEMORY_COST = 1024 * 1024
-MAX_KDF_ITERATIONS = 64
-MAX_KDF_LANES = 64
+MAX_KDF_MEMORY_COST = 512 * 1024
+MAX_KDF_ITERATIONS = 16
+MAX_KDF_LANES = 16
+MAX_KDF_WORK_PRODUCT = 4 * 1024 * 1024
 
 _HKDF_SALT = b"vaultdesk-hkdf-v1"
 _INFO_DB = b"vaultdesk:db"
@@ -84,6 +85,8 @@ class KdfParams:
             raise ValueError(f"length must be {KEY_SIZE}")
         if self.memory_cost < 8 * self.lanes:
             raise ValueError("memory_cost must be at least 8 * lanes")
+        if self.memory_cost * self.iterations > MAX_KDF_WORK_PRODUCT:
+            raise ValueError(f"memory_cost * iterations must be <= {MAX_KDF_WORK_PRODUCT}")
 
     @classmethod
     def fast_for_tests(cls) -> KdfParams:

@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import struct
 import sys
 import unicodedata
@@ -69,6 +70,8 @@ _LOCK_FILENAME = "vault.lock"
 _KEY_MANIFEST_FILENAME = "vault.key.json"
 _AUDIT_FILENAME = "audit.jsonl"
 _BLOBS_DIRNAME = "blobs"
+_MAX_KEY_MANIFEST_BYTES = 1 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
 
 _SNAPSHOT_RE = re.compile(r"^vault\.(\d{8})\.sealed$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -243,6 +246,31 @@ def _write_all(fd: int, data: bytes) -> None:
         if count <= 0:
             raise OSError("Short write to file")
         written += count
+
+
+def _read_regular_nofollow(path: Path, *, max_bytes: int | None = None) -> bytes:
+    if path.is_symlink():
+        raise VaultIntegrityError(f"Refusing to follow symlink: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VaultIntegrityError(f"Expected regular file: {path}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise VaultIntegrityError(f"File exceeds maximum allowed size ({max_bytes} B): {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(fd, _READ_CHUNK_BYTES):
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise VaultIntegrityError(
+                    f"File exceeds maximum allowed size ({max_bytes} B): {path}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _fsync_dir(dir_path: Path) -> None:
@@ -764,9 +792,10 @@ class VaultStore:
         conn: sqlite3.Connection | None = None
         try:
             try:
-                manifest = KeyManifest.from_json(key_path.read_text(encoding="utf-8"))
+                key_raw = _read_regular_nofollow(key_path, max_bytes=_MAX_KEY_MANIFEST_BYTES)
+                manifest = KeyManifest.from_json(key_raw.decode("utf-8"))
                 keys = unlock_key_manifest(manifest, passphrase)
-            except (OSError, UnicodeDecodeError, CryptoError) as exc:
+            except (OSError, UnicodeDecodeError, CryptoError, VaultIntegrityError) as exc:
                 raise VaultError("Invalid passphrase or corrupted key manifest") from exc
 
             snapshots = _list_snapshot_generations(target_dir)
@@ -774,10 +803,8 @@ class VaultStore:
                 raise VaultIntegrityError("No sealed vault snapshot found")
 
             latest_gen, latest_path = snapshots[-1]
-            if latest_path.is_symlink():
-                raise VaultIntegrityError(f"Sealed snapshot must not be a symlink: {latest_path}")
             try:
-                raw_snapshot = latest_path.read_bytes()
+                raw_snapshot = _read_regular_nofollow(latest_path)
             except OSError as exc:
                 raise VaultIntegrityError(f"Unable to read sealed snapshot: {exc}") from exc
 
@@ -855,7 +882,7 @@ class VaultStore:
         if not blob_path.is_file():
             raise VaultIntegrityError(f"Missing encrypted blob: {blob_id}")
         try:
-            sealed = blob_path.read_bytes()
+            sealed = _read_regular_nofollow(blob_path)
         except OSError as exc:
             raise VaultIntegrityError(f"Unable to read encrypted blob {blob_id}: {exc}") from exc
 
@@ -1572,8 +1599,11 @@ class VaultStore:
         if self._key_manifest_path.is_symlink() or not self._key_manifest_path.is_file():
             raise VaultIntegrityError("Key manifest vault.key.json is missing or a symlink")
         try:
-            KeyManifest.from_json(self._key_manifest_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, CryptoError) as exc:
+            key_raw = _read_regular_nofollow(
+                self._key_manifest_path, max_bytes=_MAX_KEY_MANIFEST_BYTES
+            )
+            KeyManifest.from_json(key_raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, CryptoError, VaultIntegrityError) as exc:
             raise VaultIntegrityError(f"Key manifest vault.key.json is corrupted: {exc}") from exc
 
         quick_rows = self._conn.execute("PRAGMA quick_check;").fetchall()
@@ -1591,7 +1621,7 @@ class VaultStore:
         if snap_path.is_symlink() or not snap_path.is_file():
             raise VaultIntegrityError(f"Active sealed snapshot missing: {snap_path.name}")
         try:
-            raw_snapshot = snap_path.read_bytes()
+            raw_snapshot = _read_regular_nofollow(snap_path)
         except OSError as exc:
             raise VaultIntegrityError(f"Unable to read sealed snapshot: {exc}") from exc
         header, _ = _unpack_snapshot(
@@ -1695,16 +1725,17 @@ class VaultStore:
         """Re-wrap vault.key.json under a new passphrase atomically, audit, and seal."""
         self._ensure_open()
         try:
-            current_manifest = KeyManifest.from_json(
-                self._key_manifest_path.read_text(encoding="utf-8")
+            key_raw = _read_regular_nofollow(
+                self._key_manifest_path, max_bytes=_MAX_KEY_MANIFEST_BYTES
             )
+            current_manifest = KeyManifest.from_json(key_raw.decode("utf-8"))
             new_manifest = rewrap_key_manifest(
                 current_manifest,
                 old_passphrase=old_passphrase,
                 new_passphrase=new_passphrase,
                 kdf_params=kdf_params,
             )
-        except (OSError, UnicodeDecodeError, CryptoError) as exc:
+        except (OSError, UnicodeDecodeError, CryptoError, VaultIntegrityError) as exc:
             raise VaultError("Failed to rotate passphrase: invalid current passphrase") from exc
 
         _atomic_write_bytes(

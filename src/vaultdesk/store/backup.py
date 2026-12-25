@@ -20,7 +20,7 @@ import tempfile
 import zlib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, cast
 
 if sys.platform == "win32":
     import msvcrt
@@ -542,18 +542,58 @@ def _hash_stream_and_count(stream: Any, *, max_bytes: int | None = None) -> tupl
     return hasher.hexdigest(), total
 
 
+class _BoundedGzipReader:
+    """Byte-counting sequential wrapper around gzip.GzipFile to stop decompression bombs."""
+
+    def __init__(self, gz_fh: gzip.GzipFile, max_bytes: int) -> None:
+        self._gz = gz_fh
+        self._max_bytes = max_bytes
+        self.bytes_read = 0
+
+    def allow_framing(self, extra_bytes: int) -> None:
+        self._max_bytes += extra_bytes
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self._max_bytes - self.bytes_read
+        if remaining < 0:
+            raise VaultIntegrityError(
+                f"Backup archive exceeds maximum uncompressed size limit ({self._max_bytes} B)"
+            )
+        to_read = remaining + 1 if size < 0 or size > remaining + 1 else size
+        chunk = self._gz.read(to_read)
+        self.bytes_read += len(chunk)
+        if self.bytes_read > self._max_bytes:
+            raise VaultIntegrityError(
+                f"Backup archive exceeds maximum uncompressed size limit ({self._max_bytes} B)"
+            )
+        return chunk
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        raise io.UnsupportedOperation("Streaming archive verification does not support seek")
+
+    def tell(self) -> int:
+        return self.bytes_read
+
+
 def _verify_tar_members(
     tf: tarfile.TarFile,
     *,
+    bounded_reader: _BoundedGzipReader | None = None,
     max_members: int = MAX_ARCHIVE_MEMBERS,
     max_uncompressed_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
 ) -> tuple[str, dict[str, tuple[str, int]], int]:
-    seen_members: dict[str, tarfile.TarInfo] = {}
+    seen_names: set[str] = set()
+    raw_manifest: bytes | None = None
+    verified_entries: dict[str, tuple[int, int, str, str | None]] = {}
+    cumulative_data_bytes = 0
+
     for member_count, member in enumerate(tf, start=1):
         if member_count > max_members:
             raise VaultIntegrityError(
                 f"Backup archive exceeds maximum member count ({max_members})"
             )
+        if bounded_reader is not None:
+            bounded_reader.allow_framing(2048)
         if member.issym() or member.islnk():
             raise VaultIntegrityError(
                 f"Symlinks and hardlinks are forbidden in backup archive: {member.name!r}"
@@ -562,28 +602,94 @@ def _verify_tar_members(
             raise VaultIntegrityError(
                 f"Special device/FIFO entries are forbidden in backup archive: {member.name!r}"
             )
+        if member.issparse():
+            raise VaultIntegrityError(
+                f"Sparse archive members are forbidden in backup archive: {member.name!r}"
+            )
         if not member.isreg():
             raise VaultIntegrityError(f"Non-regular archive member forbidden: {member.name!r}")
+        if member.size < 0:
+            raise VaultIntegrityError(
+                f"Negative archive member size forbidden: {member.name!r} ({member.size})"
+            )
         norm_name = _normalize_member_path(member.name)
-        if norm_name in seen_members:
+        if norm_name in seen_names:
             raise VaultIntegrityError(f"Duplicate archive member forbidden: {norm_name!r}")
-        seen_members[norm_name] = member
+        seen_names.add(norm_name)
 
-    manifest_member = seen_members.get(BACKUP_MANIFEST_FILENAME)
-    if manifest_member is None:
+        if norm_name == BACKUP_MANIFEST_FILENAME:
+            if member.size > _MAX_MANIFEST_BYTES:
+                raise VaultIntegrityError("backup-manifest.json exceeds maximum allowed size")
+            if bounded_reader is not None:
+                bounded_reader.allow_framing(member.size)
+            manifest_stream = tf.extractfile(member)
+            if manifest_stream is None:
+                raise VaultIntegrityError("Unable to read backup-manifest.json from archive")
+            with manifest_stream:
+                raw_manifest = manifest_stream.read(_MAX_MANIFEST_BYTES + 1)
+            if len(raw_manifest) > _MAX_MANIFEST_BYTES:
+                raise VaultIntegrityError("backup-manifest.json exceeds maximum allowed size")
+            continue
+
+        if norm_name == _KEY_MANIFEST_FILENAME and member.size > _MAX_KEY_MANIFEST_BYTES:
+            raise VaultIntegrityError(f"{_KEY_MANIFEST_FILENAME} exceeds maximum allowed size")
+
+        if cumulative_data_bytes + member.size > max_uncompressed_bytes:
+            raise VaultIntegrityError(
+                "Backup archive exceeds maximum uncompressed size limit "
+                f"({max_uncompressed_bytes} B)"
+            )
+
+        remaining_budget = max_uncompressed_bytes - cumulative_data_bytes
+        deferred_error: str | None = None
+        stream = tf.extractfile(member)
+        if stream is None:
+            raise VaultIntegrityError(f"Unable to read archive member: {norm_name}")
+        with stream:
+            if norm_name == _KEY_MANIFEST_FILENAME:
+                key_cap = min(_MAX_KEY_MANIFEST_BYTES, remaining_budget)
+                data = stream.read(key_cap + 1)
+                if len(data) > _MAX_KEY_MANIFEST_BYTES:
+                    raise VaultIntegrityError(
+                        f"{_KEY_MANIFEST_FILENAME} exceeds maximum allowed size"
+                    )
+                if len(data) > remaining_budget:
+                    raise VaultIntegrityError(
+                        "Backup archive exceeds maximum uncompressed size limit "
+                        f"({max_uncompressed_bytes} B)"
+                    )
+                actual_size = len(data)
+                actual_sha256 = hashlib.sha256(data).hexdigest()
+                try:
+                    KeyManifest.from_json(data.decode("utf-8"))
+                except (UnicodeDecodeError, CryptoError) as exc:
+                    deferred_error = f"Corrupted {_KEY_MANIFEST_FILENAME} in backup: {exc}"
+            elif _SNAPSHOT_RE.fullmatch(norm_name):
+                actual_sha256, actual_size = _validate_sealed_snapshot_stream(
+                    stream,
+                    norm_name,
+                    max_bytes=remaining_budget,
+                )
+            elif _BLOB_MEMBER_RE.fullmatch(norm_name):
+                actual_sha256, actual_size, deferred_error = _validate_sealed_blob_stream(
+                    stream,
+                    norm_name,
+                    max_bytes=remaining_budget,
+                )
+            else:
+                actual_sha256, actual_size = _hash_stream_and_count(
+                    stream,
+                    max_bytes=remaining_budget,
+                )
+
+        cumulative_data_bytes += actual_size
+        verified_entries[norm_name] = (member.size, actual_size, actual_sha256, deferred_error)
+
+    if raw_manifest is None:
         raise VaultIntegrityError("Missing backup-manifest.json in archive")
-    if manifest_member.size < 0 or manifest_member.size > _MAX_MANIFEST_BYTES:
-        raise VaultIntegrityError("backup-manifest.json exceeds maximum allowed size")
-    manifest_stream = tf.extractfile(manifest_member)
-    if manifest_stream is None:
-        raise VaultIntegrityError("Unable to read backup-manifest.json from archive")
-    with manifest_stream:
-        raw_manifest = manifest_stream.read(_MAX_MANIFEST_BYTES + 1)
-    if len(raw_manifest) > _MAX_MANIFEST_BYTES:
-        raise VaultIntegrityError("backup-manifest.json exceeds maximum allowed size")
 
     created_at, manifest_files = _validate_manifest_payload(raw_manifest)
-    actual_data_names = {name for name in seen_members if name != BACKUP_MANIFEST_FILENAME}
+    actual_data_names = set(verified_entries.keys())
     manifest_names = set(manifest_files.keys())
 
     if missing := sorted(manifest_names - actual_data_names):
@@ -600,65 +706,19 @@ def _verify_tar_members(
     total_bytes = 0
     for rel_name in sorted(manifest_names):
         expected_sha256, expected_size = manifest_files[rel_name]
-        member = seen_members[rel_name]
-        if member.size != expected_size:
+        header_size, actual_size, actual_sha256, deferred_error = verified_entries[rel_name]
+        if header_size != expected_size:
             raise VaultIntegrityError(
-                f"Size mismatch for {rel_name}: header {member.size} != manifest {expected_size}"
+                f"Size mismatch for {rel_name}: header {header_size} != manifest {expected_size}"
             )
-        if rel_name == _KEY_MANIFEST_FILENAME and member.size > _MAX_KEY_MANIFEST_BYTES:
-            raise VaultIntegrityError(f"{_KEY_MANIFEST_FILENAME} exceeds maximum allowed size")
-
-        remaining_budget = max_uncompressed_bytes - total_bytes
-        blob_format_error: str | None = None
-        stream = tf.extractfile(member)
-        if stream is None:
-            raise VaultIntegrityError(f"Unable to read archive member: {rel_name}")
-        with stream:
-            if rel_name == _KEY_MANIFEST_FILENAME:
-                key_cap = min(_MAX_KEY_MANIFEST_BYTES, remaining_budget)
-                data = stream.read(key_cap + 1)
-                if len(data) > _MAX_KEY_MANIFEST_BYTES:
-                    raise VaultIntegrityError(
-                        f"{_KEY_MANIFEST_FILENAME} exceeds maximum allowed size"
-                    )
-                if len(data) > remaining_budget:
-                    raise VaultIntegrityError(
-                        "Backup archive exceeds maximum uncompressed size limit "
-                        f"({max_uncompressed_bytes} B)"
-                    )
-                actual_size, actual_sha256 = len(data), hashlib.sha256(data).hexdigest()
-                try:
-                    KeyManifest.from_json(data.decode("utf-8"))
-                except (UnicodeDecodeError, CryptoError) as exc:
-                    raise VaultIntegrityError(
-                        f"Corrupted {_KEY_MANIFEST_FILENAME} in backup: {exc}"
-                    ) from exc
-            elif _SNAPSHOT_RE.fullmatch(rel_name):
-                actual_sha256, actual_size = _validate_sealed_snapshot_stream(
-                    stream,
-                    rel_name,
-                    max_bytes=remaining_budget,
-                )
-            elif _BLOB_MEMBER_RE.fullmatch(rel_name):
-                actual_sha256, actual_size, blob_format_error = _validate_sealed_blob_stream(
-                    stream,
-                    rel_name,
-                    max_bytes=remaining_budget,
-                )
-            else:
-                actual_sha256, actual_size = _hash_stream_and_count(
-                    stream,
-                    max_bytes=remaining_budget,
-                )
-
         if actual_size != expected_size:
             raise VaultIntegrityError(
                 f"Byte size mismatch for {rel_name}: {actual_size} != {expected_size}"
             )
         if not hmac.compare_digest(actual_sha256, expected_sha256):
             raise VaultIntegrityError(f"SHA-256 mismatch for {rel_name}")
-        if blob_format_error is not None:
-            raise VaultIntegrityError(blob_format_error)
+        if deferred_error is not None:
+            raise VaultIntegrityError(deferred_error)
         total_bytes += actual_size
 
     return created_at, manifest_files, total_bytes
@@ -690,12 +750,16 @@ def verify_encrypted_backup(
             archive_fd = -1
             archive_sha256, _ = _hash_stream_and_count(archive_fh)
             archive_fh.seek(0)
-            with tarfile.open(fileobj=archive_fh, mode="r:gz") as tf:
-                created_at, manifest_files, total_bytes = _verify_tar_members(
-                    tf,
-                    max_members=max_members,
-                    max_uncompressed_bytes=max_uncompressed_bytes,
-                )
+            initial_stream_cap = max_uncompressed_bytes + 32 * 1024
+            with gzip.GzipFile(fileobj=archive_fh, mode="rb") as gz_fh:
+                bounded_gz = _BoundedGzipReader(gz_fh, initial_stream_cap)
+                with tarfile.open(fileobj=cast(IO[bytes], bounded_gz), mode="r|") as tf:
+                    created_at, manifest_files, total_bytes = _verify_tar_members(
+                        tf,
+                        bounded_reader=bounded_gz,
+                        max_members=max_members,
+                        max_uncompressed_bytes=max_uncompressed_bytes,
+                    )
     except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
         raise VaultIntegrityError(f"Corrupted or invalid backup archive: {exc}") from exc
     finally:
