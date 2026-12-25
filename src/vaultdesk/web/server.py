@@ -7,6 +7,7 @@ import functools
 import html
 import json
 import os
+import shutil
 import socket
 import tempfile
 import threading
@@ -19,9 +20,16 @@ from typing import Any, ParamSpec, TypeVar
 import anyio.to_thread
 import uvicorn
 from starlette.applications import Starlette
+from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -890,33 +898,41 @@ class _VaultWebHandlers:
     async def api_export_backup(self, request: Request) -> Response:
         if err := self._require_api_auth(request):
             return err
-        with tempfile.TemporaryDirectory(prefix="vaultdesk-web-backup-") as tmp_dir:
+        tmp_dir = tempfile.mkdtemp(prefix="vaultdesk-web-backup-")
+        if os.name == "posix":
             os.chmod(tmp_dir, 0o700)
-            tmp_backup = Path(tmp_dir) / "vaultdesk-backup.tar.gz"
-            try:
-                await self._run_store(
-                    create_encrypted_backup,
-                    self.store.vault_dir,
-                    tmp_backup,
-                    acquire_lock=False,
-                )
-                archive_bytes = tmp_backup.read_bytes()
-            except (VaultError, OSError) as exc:
-                return JSONResponse({"error": str(exc)}, status_code=500)
-            finally:
-                with contextlib.suppress(OSError):
-                    tmp_backup.unlink(missing_ok=True)
+        tmp_backup = Path(tmp_dir) / "vaultdesk-backup.tar.gz"
+        try:
+            await self._run_store(
+                create_encrypted_backup,
+                self.store.vault_dir,
+                tmp_backup,
+                acquire_lock=False,
+            )
+        except VaultError, OSError:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            return JSONResponse({"error": "Failed to create encrypted backup"}, status_code=500)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+        def _cleanup_tmp_dir() -> None:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
         date_stamp = datetime.now(UTC).strftime("%Y%m%d")
         filename = safe_ascii_attachment_filename(f"vaultdesk-backup-{date_stamp}.tar.gz")
-        return Response(
-            content=archive_bytes,
+        return FileResponse(
+            path=tmp_backup,
             media_type="application/gzip",
             headers={
                 "Content-Disposition": f'attachment; filename="{filename}"',
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             },
+            background=BackgroundTask(_cleanup_tmp_dir),
         )
 
     async def api_session_lock(self, request: Request) -> Response:

@@ -26,6 +26,7 @@ from vaultdesk.store import (
     VaultIntegrityError,
     VaultStore,
     create_encrypted_backup,
+    restore_encrypted_backup,
     verify_encrypted_backup,
 )
 
@@ -366,6 +367,25 @@ def _add_maintenance_subparsers(
         help="Path to the .tar.gz backup archive to verify",
     )
     verify_backup_p.set_defaults(handler=_cmd_verify_backup, requires_passphrase=False)
+
+    restore_backup_p = subparsers.add_parser(
+        "restore-backup",
+        parents=[global_parent],
+        allow_abbrev=False,
+        help="Verify and atomically restore an encrypted .tar.gz backup into an empty directory",
+    )
+    restore_backup_p.add_argument(
+        "archive",
+        metavar="PATH",
+        help="Path to the .tar.gz backup archive to restore",
+    )
+    restore_backup_p.add_argument(
+        "--target",
+        required=True,
+        metavar="DIR",
+        help="Destination directory (must not exist or must be empty)",
+    )
+    restore_backup_p.set_defaults(handler=_cmd_restore_backup, requires_passphrase=False)
 
     rotate_p = subparsers.add_parser(
         "rotate-passphrase",
@@ -801,6 +821,28 @@ def _cmd_verify_backup(args: argparse.Namespace, _vault_dir: Path, _passphrase: 
         print(f"Backup verification: OK ({summary['archive']})")
         print(f"  Format version: {summary['format_version']}")
         print(f"  Files verified: {summary['file_count']} ({summary['total_bytes']} bytes)")
+        print(f"  Archive SHA-256: {summary['archive_sha256']}")
+    return 0
+
+
+def _cmd_restore_backup(args: argparse.Namespace, _vault_dir: Path, _passphrase: str) -> int:
+    archive_path = Path(args.archive)
+    target_dir = Path(args.target)
+    try:
+        summary = restore_encrypted_backup(archive_path, target_dir)
+    except (VaultIntegrityError, VaultError, CryptoError, ValueError, OSError) as exc:
+        if args.json_output:
+            _emit_json({"ok": False, "error": str(exc)})
+        else:
+            sys.stderr.write(f"Backup restore FAILED: {exc}\n")
+        return 1
+
+    if args.json_output:
+        _emit_json(summary)
+    else:
+        print(f"Restored encrypted backup: {summary['archive']} -> {summary['target']}")
+        print(f"  Format version: {summary['format_version']}")
+        print(f"  Files restored: {summary['file_count']} ({summary['total_bytes']} bytes)")
         print(f"  Archive SHA-256: {summary['archive_sha256']}")
     return 0
 

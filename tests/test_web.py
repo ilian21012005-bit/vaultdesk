@@ -909,3 +909,62 @@ def test_web_sec_fetch_site_extra_headers_and_corrupt_blob_download_409(web_ctx)
 
     r_dl = client.get(f"/api/documents/{doc_id}/download")
     assert r_dl.status_code == 409
+
+
+def test_export_backup_streaming_cleanup_and_sanitized_500(
+    web_ctx,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    import vaultdesk.web.server as server_mod
+
+    _, auth_state, client = web_ctx
+    headers = _authenticate(client, auth_state)
+    client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("stream_doc.txt", b"streamed-backup-payload", "text/plain")},
+    )
+
+    created_dirs: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def _tracking_mkdtemp(*args, **kwargs) -> str:
+        path = real_mkdtemp(*args, **kwargs)
+        created_dirs.append(Path(path))
+        return path
+
+    monkeypatch.setattr(server_mod.tempfile, "mkdtemp", _tracking_mkdtemp)
+
+    # 1. Successful export streams via FileResponse (with Content-Length) and cleans up temp dir
+    resp = client.get("/api/export/backup.tar.gz")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/gzip")
+    assert int(resp.headers["content-length"]) == len(resp.content)
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    _assert_security_headers(resp.headers)
+    web_dirs = [p for p in created_dirs if p.name.startswith("vaultdesk-web-backup-")]
+    assert len(web_dirs) == 1
+    assert all(not p.exists() for p in created_dirs)
+
+    archive_file = tmp_path / "streamed.tar.gz"
+    archive_file.write_bytes(resp.content)
+    assert verify_encrypted_backup(archive_file)["ok"] is True
+
+    # 2. Failure during backup creation returns sanitized 500 without leaking exception text
+    def _failing_backup(*_args, **_kwargs):
+        raise OSError("/secret/internal/path/boom-token-999")
+
+    monkeypatch.setattr(server_mod, "create_encrypted_backup", _failing_backup)
+    r_err = client.get("/api/export/backup.tar.gz")
+    assert r_err.status_code == 500
+    assert r_err.json() == {"error": "Failed to create encrypted backup"}
+    assert "boom-token-999" not in r_err.text
+    assert "/secret/internal/path" not in r_err.text
+    _assert_security_headers(r_err.headers)
+    web_dirs_after = [p for p in created_dirs if p.name.startswith("vaultdesk-web-backup-")]
+    assert len(web_dirs_after) == 2
+    assert all(not p.exists() for p in created_dirs)

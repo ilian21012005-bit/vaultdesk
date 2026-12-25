@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import struct
 import sys
@@ -575,6 +576,40 @@ class _BoundedGzipReader:
         return self.bytes_read
 
 
+def _is_allowed_restore_member(norm_name: str) -> bool:
+    return (
+        norm_name in (_KEY_MANIFEST_FILENAME, _AUDIT_FILENAME)
+        or _SNAPSHOT_RE.fullmatch(norm_name) is not None
+        or _BLOB_MEMBER_RE.fullmatch(norm_name) is not None
+    )
+
+
+def _validate_tar_member_header(member: tarfile.TarInfo, seen_names: set[str]) -> str:
+    if member.issym() or member.islnk():
+        raise VaultIntegrityError(
+            f"Symlinks and hardlinks are forbidden in backup archive: {member.name!r}"
+        )
+    if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+        raise VaultIntegrityError(
+            f"Special device/FIFO entries are forbidden in backup archive: {member.name!r}"
+        )
+    if member.issparse():
+        raise VaultIntegrityError(
+            f"Sparse archive members are forbidden in backup archive: {member.name!r}"
+        )
+    if not member.isreg():
+        raise VaultIntegrityError(f"Non-regular archive member forbidden: {member.name!r}")
+    if member.size < 0:
+        raise VaultIntegrityError(
+            f"Negative archive member size forbidden: {member.name!r} ({member.size})"
+        )
+    norm_name = _normalize_member_path(member.name)
+    if norm_name in seen_names:
+        raise VaultIntegrityError(f"Duplicate archive member forbidden: {norm_name!r}")
+    seen_names.add(norm_name)
+    return norm_name
+
+
 def _verify_tar_members(
     tf: tarfile.TarFile,
     *,
@@ -594,28 +629,7 @@ def _verify_tar_members(
             )
         if bounded_reader is not None:
             bounded_reader.allow_framing(2048)
-        if member.issym() or member.islnk():
-            raise VaultIntegrityError(
-                f"Symlinks and hardlinks are forbidden in backup archive: {member.name!r}"
-            )
-        if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
-            raise VaultIntegrityError(
-                f"Special device/FIFO entries are forbidden in backup archive: {member.name!r}"
-            )
-        if member.issparse():
-            raise VaultIntegrityError(
-                f"Sparse archive members are forbidden in backup archive: {member.name!r}"
-            )
-        if not member.isreg():
-            raise VaultIntegrityError(f"Non-regular archive member forbidden: {member.name!r}")
-        if member.size < 0:
-            raise VaultIntegrityError(
-                f"Negative archive member size forbidden: {member.name!r} ({member.size})"
-            )
-        norm_name = _normalize_member_path(member.name)
-        if norm_name in seen_names:
-            raise VaultIntegrityError(f"Duplicate archive member forbidden: {norm_name!r}")
-        seen_names.add(norm_name)
+        norm_name = _validate_tar_member_header(member, seen_names)
 
         if norm_name == BACKUP_MANIFEST_FILENAME:
             if member.size > _MAX_MANIFEST_BYTES:
@@ -760,6 +774,8 @@ def verify_encrypted_backup(
                         max_members=max_members,
                         max_uncompressed_bytes=max_uncompressed_bytes,
                     )
+                while bounded_gz.read(_READ_CHUNK_BYTES):
+                    pass
     except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
         raise VaultIntegrityError(f"Corrupted or invalid backup archive: {exc}") from exc
     finally:
@@ -775,4 +791,255 @@ def verify_encrypted_backup(
         "file_count": len(manifest_files),
         "total_bytes": total_bytes,
         "archive_sha256": archive_sha256,
+    }
+
+
+def _validate_restore_target(target_dir: Path) -> None:
+    if target_dir.name in ("", ".", "..") or target_dir == target_dir.parent:
+        raise VaultError(f"Invalid restore target directory: {target_dir}")
+    _assert_no_symlink_in_path(target_dir)
+    if target_dir.exists():
+        if not target_dir.is_dir():
+            raise VaultError(f"Restore target path is not a directory: {target_dir}")
+        if any(target_dir.iterdir()):
+            raise VaultError(f"Restore target directory is not empty: {target_dir}")
+    parent = target_dir.parent
+    if parent.exists() and not parent.is_dir():
+        raise VaultError(f"Restore target parent path is not a directory: {parent}")
+
+
+def _write_stream_nofollow(
+    dest: Path,
+    stream: Any,
+    *,
+    max_bytes: int,
+    expected_size: int,
+) -> tuple[str, int]:
+    if dest.is_symlink():
+        raise VaultIntegrityError(f"Refusing to write through symlink: {dest}")
+    fd = os.open(dest, _nofollow_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL), 0o600)
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        if os.name == "posix":
+            os.chmod(dest, 0o600)
+        with os.fdopen(fd, "wb") as out_fh:
+            fd = -1
+            while chunk := stream.read(_READ_CHUNK_BYTES):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise VaultIntegrityError(
+                        f"Backup archive exceeds maximum uncompressed size limit ({max_bytes} B)"
+                    )
+                hasher.update(chunk)
+                out_fh.write(chunk)
+            if total != expected_size:
+                raise VaultIntegrityError(
+                    f"Byte size mismatch extracting {dest.name}: {total} != {expected_size}"
+                )
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+    except BaseException:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            dest.unlink(missing_ok=True)
+        raise
+    return hasher.hexdigest(), total
+
+
+def _ensure_staging_dir(dir_path: Path) -> None:
+    if dir_path.is_symlink():
+        raise VaultIntegrityError(f"Refusing to follow symlink staging directory: {dir_path}")
+    dir_path.mkdir(mode=0o700, exist_ok=True)
+    if dir_path.is_symlink():
+        raise VaultIntegrityError(f"Refusing to follow symlink staging directory: {dir_path}")
+    if os.name == "posix":
+        os.chmod(dir_path, 0o700)
+
+
+def _extract_tar_to_staging(
+    tf: tarfile.TarFile,
+    staging_dir: Path,
+    *,
+    bounded_reader: _BoundedGzipReader,
+    max_members: int,
+    max_uncompressed_bytes: int,
+) -> tuple[str, dict[str, tuple[str, int]], int]:
+    staging_root = staging_dir.resolve()
+    blobs_dir = staging_dir / _BLOBS_DIRNAME
+    seen_names: set[str] = set()
+    raw_manifest: bytes | None = None
+    extracted_entries: dict[str, tuple[int, int, str]] = {}
+    cumulative_data_bytes = 0
+
+    for member_count, member in enumerate(tf, start=1):
+        if member_count > max_members:
+            raise VaultIntegrityError(
+                f"Backup archive exceeds maximum member count ({max_members})"
+            )
+        bounded_reader.allow_framing(2048)
+        norm_name = _validate_tar_member_header(member, seen_names)
+
+        if norm_name == BACKUP_MANIFEST_FILENAME:
+            if member.size > _MAX_MANIFEST_BYTES:
+                raise VaultIntegrityError("backup-manifest.json exceeds maximum allowed size")
+            bounded_reader.allow_framing(member.size)
+            manifest_stream = tf.extractfile(member)
+            if manifest_stream is None:
+                raise VaultIntegrityError("Unable to read backup-manifest.json from archive")
+            with manifest_stream:
+                raw_manifest = manifest_stream.read(_MAX_MANIFEST_BYTES + 1)
+            if len(raw_manifest) > _MAX_MANIFEST_BYTES:
+                raise VaultIntegrityError("backup-manifest.json exceeds maximum allowed size")
+            continue
+
+        if not _is_allowed_restore_member(norm_name):
+            raise VaultIntegrityError(f"Forbidden member in backup archive: {norm_name!r}")
+        if norm_name == _KEY_MANIFEST_FILENAME and member.size > _MAX_KEY_MANIFEST_BYTES:
+            raise VaultIntegrityError(f"{_KEY_MANIFEST_FILENAME} exceeds maximum allowed size")
+        if cumulative_data_bytes + member.size > max_uncompressed_bytes:
+            raise VaultIntegrityError(
+                "Backup archive exceeds maximum uncompressed size limit "
+                f"({max_uncompressed_bytes} B)"
+            )
+
+        dest = staging_dir / norm_name
+        if not dest.resolve().is_relative_to(staging_root):
+            raise VaultIntegrityError(f"Path traversal forbidden during restore: {norm_name!r}")
+        if norm_name.startswith(f"{_BLOBS_DIRNAME}/"):
+            _ensure_staging_dir(blobs_dir)
+
+        remaining_budget = max_uncompressed_bytes - cumulative_data_bytes
+        stream = tf.extractfile(member)
+        if stream is None:
+            raise VaultIntegrityError(f"Unable to read archive member: {norm_name}")
+        with stream:
+            actual_sha256, actual_size = _write_stream_nofollow(
+                dest,
+                stream,
+                max_bytes=remaining_budget,
+                expected_size=member.size,
+            )
+
+        cumulative_data_bytes += actual_size
+        extracted_entries[norm_name] = (member.size, actual_size, actual_sha256)
+
+    if raw_manifest is None:
+        raise VaultIntegrityError("Missing backup-manifest.json in archive")
+
+    created_at, manifest_files = _validate_manifest_payload(raw_manifest)
+    actual_data_names = set(extracted_entries.keys())
+    manifest_names = set(manifest_files.keys())
+
+    if missing := sorted(manifest_names - actual_data_names):
+        raise VaultIntegrityError(f"Backup missing manifested file(s): {', '.join(missing)}")
+    if extra := sorted(actual_data_names - manifest_names):
+        raise VaultIntegrityError(f"Backup contains unmanifested file(s): {', '.join(extra)}")
+
+    total_bytes = 0
+    for rel_name in sorted(manifest_names):
+        expected_sha256, expected_size = manifest_files[rel_name]
+        header_size, actual_size, actual_sha256 = extracted_entries[rel_name]
+        if header_size != expected_size or actual_size != expected_size:
+            raise VaultIntegrityError(f"Size mismatch for {rel_name}")
+        if not hmac.compare_digest(actual_sha256, expected_sha256):
+            raise VaultIntegrityError(f"SHA-256 mismatch for {rel_name}")
+        total_bytes += actual_size
+
+    _ensure_staging_dir(blobs_dir)
+    _fsync_dir(blobs_dir)
+    _fsync_dir(staging_dir)
+    return created_at, manifest_files, total_bytes
+
+
+def restore_encrypted_backup(
+    archive_path: Path,
+    target_dir: Path,
+    *,
+    max_members: int = MAX_ARCHIVE_MEMBERS,
+    max_uncompressed_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+) -> dict[str, Any]:
+    """Verify and atomically restore an encrypted VaultDesk .tar.gz backup into target_dir."""
+    if not _is_strict_int(max_members) or max_members < 1:
+        raise ValueError("max_members must be a positive integer")
+    if not _is_strict_int(max_uncompressed_bytes) or max_uncompressed_bytes < 1:
+        raise ValueError("max_uncompressed_bytes must be a positive integer")
+
+    resolved_archive = Path(archive_path).expanduser()
+    resolved_target = Path(target_dir).expanduser()
+    _validate_restore_target(resolved_target)
+
+    verify_summary = verify_encrypted_backup(
+        resolved_archive,
+        max_members=max_members,
+        max_uncompressed_bytes=max_uncompressed_bytes,
+    )
+    expected_archive_sha256 = str(verify_summary["archive_sha256"])
+
+    # Re-validate target before creating parent or staging directory.
+    _validate_restore_target(resolved_target)
+    parent = resolved_target.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _validate_restore_target(resolved_target)
+
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{resolved_target.name}.restore-", dir=parent))
+    if os.name == "posix":
+        os.chmod(staging_dir, 0o700)
+
+    replaced = False
+    archive_fd = -1
+    try:
+        archive_fd = os.open(resolved_archive, _nofollow_flags(os.O_RDONLY))
+        st = os.fstat(archive_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VaultIntegrityError(f"Expected regular file: {resolved_archive}")
+        with os.fdopen(archive_fd, "rb") as archive_fh:
+            archive_fd = -1
+            actual_archive_sha256, _ = _hash_stream_and_count(archive_fh)
+            if not hmac.compare_digest(actual_archive_sha256, expected_archive_sha256):
+                raise VaultIntegrityError("Backup archive changed during restore")
+            archive_fh.seek(0)
+            initial_stream_cap = max_uncompressed_bytes + 32 * 1024
+            with gzip.GzipFile(fileobj=archive_fh, mode="rb") as gz_fh:
+                bounded_gz = _BoundedGzipReader(gz_fh, initial_stream_cap)
+                with tarfile.open(fileobj=cast(IO[bytes], bounded_gz), mode="r|") as tf:
+                    created_at, manifest_files, total_bytes = _extract_tar_to_staging(
+                        tf,
+                        staging_dir,
+                        bounded_reader=bounded_gz,
+                        max_members=max_members,
+                        max_uncompressed_bytes=max_uncompressed_bytes,
+                    )
+
+        _validate_restore_target(resolved_target)
+        if sys.platform == "win32" and resolved_target.exists():
+            if not resolved_target.is_dir():
+                raise VaultError(f"Restore target path is not a directory: {resolved_target}")
+            resolved_target.rmdir()
+        os.replace(staging_dir, resolved_target)
+        replaced = True
+        if os.name == "posix":
+            os.chmod(resolved_target, 0o700)
+        _fsync_dir(parent)
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise VaultIntegrityError(f"Corrupted or invalid backup archive: {exc}") from exc
+    finally:
+        if archive_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(archive_fd)
+        if not replaced:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+    return {
+        "ok": True,
+        "archive": str(resolved_archive),
+        "target": str(resolved_target),
+        "format_version": BACKUP_FORMAT_VERSION,
+        "created_at": created_at,
+        "file_count": len(manifest_files),
+        "total_bytes": total_bytes,
+        "archive_sha256": expected_archive_sha256,
     }

@@ -691,3 +691,91 @@ def test_cli_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert rc == 0
     assert "0.3.0" in out
+
+
+def test_restore_backup_cli_round_trip_and_errors(
+    vault_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--vault", str(vault_env), "init", "--fast-kdf"]) == 0
+    assert (
+        main(
+            [
+                "--vault",
+                str(vault_env),
+                "ingest",
+                str(FIXTURES_DIR / "xss_note.md"),
+                "--tag",
+                "restore-test",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    backup_file = tmp_path / "restore-src.tar.gz"
+    monkeypatch.delenv("VAULTDESK_PASSPHRASE", raising=False)
+    rc_bak, bak_res = _run_json(
+        ["--vault", str(vault_env), "--json", "backup", "--output", str(backup_file)],
+        capsys,
+    )
+    assert rc_bak == 0
+    assert bak_res["ok"] is True
+
+    # Restore via JSON mode without passphrase
+    restored_dir = tmp_path / "restored-vault"
+    rc_res, res_payload = _run_json(
+        ["--json", "restore-backup", str(backup_file), "--target", str(restored_dir)],
+        capsys,
+    )
+    assert rc_res == 0
+    assert res_payload["ok"] is True
+    assert res_payload["target"] == str(restored_dir)
+    assert res_payload["archive_sha256"] == bak_res["sha256"]
+    assert not (restored_dir / "backup-manifest.json").exists()
+
+    # Plaintext output mode into an existing empty directory
+    empty_target = tmp_path / "empty-target"
+    empty_target.mkdir()
+    rc_plain = main(["restore-backup", str(backup_file), "--target", str(empty_target)])
+    plain_out = capsys.readouterr().out
+    assert rc_plain == 0
+    assert "Restored encrypted backup:" in plain_out
+
+    # Restored vault passes full cryptographic verify and FTS5 search
+    monkeypatch.setenv("VAULTDESK_PASSPHRASE", TEST_PASSPHRASE)
+    rc_ver, ver_payload = _run_json(["--vault", str(restored_dir), "--json", "verify"], capsys)
+    assert rc_ver == 0
+    assert ver_payload["ok"] is True
+    assert ver_payload["documents_checked"] == 1
+    assert ver_payload["blobs_checked"] == 1
+
+    rc_search, search_payload = _run_json(
+        ["--vault", str(restored_dir), "--json", "search", "rappel"],
+        capsys,
+    )
+    assert rc_search == 0
+    assert search_payload["count"] == 1
+
+    # Non-empty target fails cleanly with exit code 1
+    rc_nonempty, nonempty_err = _run_json(
+        ["--json", "restore-backup", str(backup_file), "--target", str(restored_dir)],
+        capsys,
+    )
+    assert rc_nonempty == 1
+    assert nonempty_err["ok"] is False
+    assert "not empty" in str(nonempty_err["error"]).lower()
+
+    # Corrupted archive fails cleanly without creating target
+    bad_arc = tmp_path / "tampered.tar.gz"
+    bad_arc.write_bytes(b"corrupted-archive")
+    untouched_target = tmp_path / "untouched-target"
+    rc_bad, bad_err = _run_json(
+        ["--json", "restore-backup", str(bad_arc), "--target", str(untouched_target)],
+        capsys,
+    )
+    assert rc_bad == 1
+    assert bad_err["ok"] is False
+    assert not untouched_target.exists()
