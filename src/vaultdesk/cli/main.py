@@ -258,6 +258,54 @@ def _add_document_subparsers(
     )
     due_p.set_defaults(handler=_cmd_due)
 
+    edit_p = subparsers.add_parser(
+        "edit-doc",
+        parents=[global_parent],
+        allow_abbrev=False,
+        help="Update metadata (title, tags, amount, currency) of a vaulted document",
+    )
+    edit_p.add_argument("doc_id", type=int, help="Numeric document ID")
+    edit_p.add_argument("--title", default=None, help="New display title/filename")
+    edit_p.add_argument(
+        "--tags",
+        default=None,
+        help="Comma-separated list of tags (replaces existing tags; pass empty string to clear)",
+    )
+    edit_p.add_argument(
+        "--amount",
+        default=None,
+        help="Monetary amount string parsed via Decimal into integer cents",
+    )
+    edit_p.add_argument(
+        "--currency",
+        default=None,
+        help="ISO-4217 currency code (used with --amount or updated alone)",
+    )
+    edit_p.set_defaults(handler=_cmd_edit_doc)
+
+    delete_p = subparsers.add_parser(
+        "delete-doc",
+        parents=[global_parent],
+        allow_abbrev=False,
+        help="Delete a document and its unreferenced encrypted blob (requires --yes)",
+    )
+    delete_p.add_argument("doc_id", type=int, help="Numeric document ID")
+    delete_p.add_argument(
+        "--yes",
+        action="store_true",
+        default=False,
+        help="Confirm permanent deletion of the document",
+    )
+    delete_p.set_defaults(handler=_cmd_delete_doc)
+
+    stats_p = subparsers.add_parser(
+        "stats",
+        parents=[global_parent],
+        allow_abbrev=False,
+        help="Show vault statistics (documents, transactions, deadlines, size, audit log)",
+    )
+    stats_p.set_defaults(handler=_cmd_stats)
+
 
 def _add_finance_subparsers(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
@@ -655,6 +703,142 @@ def _cmd_due(args: argparse.Namespace, vault_dir: Path, passphrase: str) -> int:
                 )
         for warning in warnings:
             sys.stderr.write(f"Warning: {warning}\n")
+    return 0
+
+
+def _cmd_edit_doc(args: argparse.Namespace, vault_dir: Path, passphrase: str) -> int:
+    if args.doc_id <= 0:
+        raise CliUsageError("doc_id must be a positive integer")
+
+    has_title = args.title is not None
+    has_tags = args.tags is not None
+    has_amount = args.amount is not None
+    has_currency = args.currency is not None
+    if not (has_title or has_tags or has_amount or has_currency):
+        raise CliUsageError("Provide at least one of --title, --tags, --amount, or --currency")
+
+    parsed_tags: list[str] | None = None
+    if has_tags:
+        raw_tags = str(args.tags)
+        parsed_tags = [part.strip() for part in raw_tags.split(",") if part.strip()]
+
+    amount_cents: int | None = None
+    currency_val: str | None = None
+    if has_amount:
+        currency_hint = str(args.currency).strip().upper() if has_currency else None
+        money = parse_money(str(args.amount), currency=currency_hint)
+        amount_cents = money.cents
+        currency_val = money.currency
+    elif has_currency:
+        currency_val = Money(cents=0, currency=str(args.currency).strip().upper()).currency
+
+    with VaultStore.open_vault(vault_dir, passphrase) as store:
+        updated = store.update_document_metadata(
+            args.doc_id,
+            title=args.title if has_title else None,
+            tags=parsed_tags,
+            amount_cents=amount_cents,
+            currency=currency_val,
+        )
+
+    formatted_amount = (
+        Money(updated.amount_cents, updated.currency).format_display()
+        if updated.amount_cents is not None and updated.currency is not None
+        else None
+    )
+    if args.json_output:
+        _emit_json(
+            {
+                "ok": True,
+                "doc_id": updated.id,
+                "filename": updated.filename,
+                "tags": list(updated.tags),
+                "amount_cents": updated.amount_cents,
+                "currency": updated.currency,
+                "amount_formatted": formatted_amount,
+            }
+        )
+    else:
+        tags_str = ", ".join(updated.tags) if updated.tags else "(none)"
+        print(f"Updated document #{updated.id}: {updated.filename}")
+        print(f"  Tags: {tags_str}")
+        if formatted_amount is not None:
+            print(f"  Amount: {formatted_amount}")
+        elif updated.currency is not None:
+            print(f"  Currency: {updated.currency}")
+    return 0
+
+
+def _cmd_delete_doc(args: argparse.Namespace, vault_dir: Path, passphrase: str) -> int:
+    if args.doc_id <= 0:
+        raise CliUsageError("doc_id must be a positive integer")
+    if not args.yes:
+        raise CliUsageError("Refusing to delete document without --yes")
+
+    with VaultStore.open_vault(vault_dir, passphrase) as store:
+        deleted = store.delete_document(args.doc_id)
+
+    if not deleted:
+        raise CliRuntimeError(f"Document {args.doc_id} not found")
+
+    if args.json_output:
+        _emit_json({"ok": True, "deleted": True, "doc_id": args.doc_id})
+    else:
+        print(f"Deleted document #{args.doc_id}")
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace, vault_dir: Path, passphrase: str) -> int:
+    with VaultStore.open_vault(vault_dir, passphrase) as store:
+        overview = store.overview_stats()
+        docs = store.list_documents(limit=1_000_000)
+        ledger_entries = store.list_ledger(limit=1_000_000)
+        report = store.verify()
+
+    total_bytes = sum(doc.size_bytes for doc in docs)
+    raw_totals = overview["ledger_totals"]
+    assert isinstance(raw_totals, dict)
+    formatted_totals = {
+        cur: {
+            "cents": total_cents,
+            "formatted": Money(total_cents, cur).format_display(),
+        }
+        for cur, total_cents in raw_totals.items()
+    }
+    payload: dict[str, Any] = {
+        "ok": True,
+        "generation": overview["generation"],
+        "document_count": overview["document_count"],
+        "total_bytes": total_bytes,
+        "transaction_count": len(ledger_entries),
+        "open_deadlines": overview["open_deadlines"],
+        "overdue_deadlines": overview["overdue_deadlines"],
+        "due_soon_deadlines": overview["due_soon_deadlines"],
+        "ledger_totals": formatted_totals,
+        "tags": overview["tags"],
+        "audit_entries": report.audit_entries_checked,
+        "pinned_audit_seq": report.pinned_audit_seq,
+        "uncommitted_audit_tail": len(report.uncommitted_tail),
+    }
+
+    if args.json_output:
+        _emit_json(payload)
+    else:
+        print(f"Vault statistics (generation {payload['generation']})")
+        print(f"  Documents: {payload['document_count']} ({total_bytes} bytes)")
+        print(f"  Transactions: {payload['transaction_count']}")
+        print(
+            f"  Deadlines: {payload['open_deadlines']} open "
+            f"({payload['overdue_deadlines']} overdue, {payload['due_soon_deadlines']} due soon)"
+        )
+        print(
+            f"  Audit log: {payload['audit_entries']} entries "
+            f"(pinned seq {payload['pinned_audit_seq']}, tail {payload['uncommitted_audit_tail']})"
+        )
+        if formatted_totals:
+            print("  Ledger totals:")
+            for cur, entry in formatted_totals.items():
+                print(f"    {cur}: {entry['formatted']}")
     return 0
 
 

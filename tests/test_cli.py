@@ -779,3 +779,159 @@ def test_restore_backup_cli_round_trip_and_errors(
     assert rc_bad == 1
     assert bad_err["ok"] is False
     assert not untouched_target.exists()
+
+
+def test_cli_edit_doc_stats_and_delete_doc_round_trip(
+    vault_env: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. init -> ingest
+    rc_init, init_res = _run_json(
+        ["--vault", str(vault_env), "--json", "init", "--fast-kdf"],
+        capsys,
+    )
+    assert rc_init == 0
+    assert init_res["ok"] is True
+
+    rc_ing, ing_res = _run_json(
+        [
+            "--vault",
+            str(vault_env),
+            "--json",
+            "ingest",
+            str(FIXTURES_DIR / "xss_note.md"),
+            "--tag",
+            "initial",
+        ],
+        capsys,
+    )
+    assert rc_ing == 0
+    doc_id = int(ing_res["doc_id"])
+    doc_size = int(ing_res["size_bytes"])
+
+    # 2. edit-doc validation failures (no fields / invalid doc_id / unknown doc_id)
+    rc_nofields, nofields_err = _run_json(
+        ["--vault", str(vault_env), "--json", "edit-doc", str(doc_id)],
+        capsys,
+    )
+    assert rc_nofields == 2
+    assert nofields_err["ok"] is False
+
+    rc_missing, missing_err = _run_json(
+        ["--vault", str(vault_env), "--json", "edit-doc", "9999", "--title", "Missing.md"],
+        capsys,
+    )
+    assert rc_missing == 1
+    assert missing_err["ok"] is False
+
+    # 3. edit-doc updates title, tags, amount (via Decimal/parse_money), and currency
+    rc_edit, edit_res = _run_json(
+        [
+            "--vault",
+            str(vault_env),
+            "--json",
+            "edit-doc",
+            str(doc_id),
+            "--title",
+            "Updated Invoice 2026.md",
+            "--tags",
+            "finance, 2026, finance",
+            "--amount",
+            "42,50 EUR",
+        ],
+        capsys,
+    )
+    assert rc_edit == 0
+    assert edit_res["ok"] is True
+    assert edit_res["doc_id"] == doc_id
+    assert edit_res["filename"] == "Updated Invoice 2026.md"
+    assert edit_res["tags"] == ["finance", "2026"]
+    assert edit_res["amount_cents"] == 4250
+    assert edit_res["currency"] == "EUR"
+
+    # Plaintext edit-doc output mode (clearing tags)
+    rc_edit_plain = main(
+        ["--vault", str(vault_env), "edit-doc", str(doc_id), "--tags", "", "--currency", "USD"]
+    )
+    edit_plain_out = capsys.readouterr().out
+    assert rc_edit_plain == 0
+    assert f"Updated document #{doc_id}" in edit_plain_out
+    assert "(none)" in edit_plain_out
+
+    # FTS5 reflects updated title
+    rc_search, search_res = _run_json(
+        ["--vault", str(vault_env), "--json", "search", "Updated"],
+        capsys,
+    )
+    assert rc_search == 0
+    assert [r["doc_id"] for r in search_res["results"]] == [doc_id]
+
+    # Add a ledger entry so stats reports transaction count & totals accurately
+    rc_led, _ = _run_json(
+        [
+            "--vault",
+            str(vault_env),
+            "--json",
+            "ledger",
+            "add",
+            "--date",
+            "2026-12-01",
+            "--payee",
+            "Utility Co",
+            "--amount",
+            "-19.99",
+            "--currency",
+            "EUR",
+        ],
+        capsys,
+    )
+    assert rc_led == 0
+
+    # 4. stats (JSON & plaintext)
+    rc_stats, stats_res = _run_json(["--vault", str(vault_env), "--json", "stats"], capsys)
+    assert rc_stats == 0
+    assert stats_res["ok"] is True
+    assert stats_res["document_count"] == 1
+    assert stats_res["total_bytes"] == doc_size
+    assert stats_res["transaction_count"] == 1
+    assert stats_res["ledger_totals"]["EUR"]["cents"] == -1999
+    assert int(stats_res["audit_entries"]) >= 4
+    assert stats_res["uncommitted_audit_tail"] == 0
+
+    rc_stats_plain = main(["--vault", str(vault_env), "stats"])
+    stats_plain_out = capsys.readouterr().out
+    assert rc_stats_plain == 0
+    assert "Vault statistics" in stats_plain_out
+    assert "Documents: 1" in stats_plain_out
+    assert "Transactions: 1" in stats_plain_out
+
+    # 5. delete-doc refuses without --yes (exit code 2) and leaves doc intact
+    rc_deny, deny_err = _run_json(
+        ["--vault", str(vault_env), "--json", "delete-doc", str(doc_id)],
+        capsys,
+    )
+    assert rc_deny == 2
+    assert deny_err["ok"] is False
+    assert "--yes" in str(deny_err["error"])
+
+    # delete-doc with --yes deletes document & blob
+    rc_del, del_res = _run_json(
+        ["--vault", str(vault_env), "--json", "delete-doc", str(doc_id), "--yes"],
+        capsys,
+    )
+    assert rc_del == 0
+    assert del_res == {"ok": True, "deleted": True, "doc_id": doc_id}
+
+    # Deleting a missing document returns exit code 1
+    rc_del_missing, del_missing_err = _run_json(
+        ["--vault", str(vault_env), "--json", "delete-doc", str(doc_id), "--yes"],
+        capsys,
+    )
+    assert rc_del_missing == 1
+    assert del_missing_err["ok"] is False
+
+    # stats reflects deletion
+    rc_stats_after, stats_after = _run_json(["--vault", str(vault_env), "--json", "stats"], capsys)
+    assert rc_stats_after == 0
+    assert stats_after["document_count"] == 0
+    assert stats_after["total_bytes"] == 0
