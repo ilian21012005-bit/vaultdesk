@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import gzip
 import hashlib
 import hmac
@@ -15,12 +14,18 @@ import re
 import secrets
 import stat
 import struct
+import sys
 import tarfile
 import tempfile
 import zlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from vaultdesk.crypto import NONCE_SIZE, SEAL_MAGIC, CryptoError, KeyManifest
 from vaultdesk.crypto.engine import GCM_TAG_SIZE
@@ -44,6 +49,8 @@ _MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 _MAX_KEY_MANIFEST_BYTES = 1 * 1024 * 1024
 _MAX_SNAPSHOT_HEADER_BYTES = 64 * 1024
 _MIN_SEALED_PAYLOAD_BYTES = len(SEAL_MAGIC) + NONCE_SIZE + GCM_TAG_SIZE
+MAX_ARCHIVE_MEMBERS = 10_000
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
 _READ_CHUNK_BYTES = 65536
 
 
@@ -52,7 +59,7 @@ def _is_strict_int(value: object) -> bool:
 
 
 def _nofollow_flags(base_flags: int) -> int:
-    return base_flags | getattr(os, "O_NOFOLLOW", 0)
+    return base_flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
 
 
 def _read_regular_nofollow(path: Path, *, max_bytes: int | None = None) -> bytes:
@@ -80,6 +87,8 @@ def _read_regular_nofollow(path: Path, *, max_bytes: int | None = None) -> bytes
 
 
 def _fsync_dir(dir_path: Path) -> None:
+    if sys.platform == "win32":
+        return
     fd = os.open(dir_path, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -128,7 +137,12 @@ def _read_exact_stream_bytes(stream: Any, count: int) -> bytes:
     return b"".join(chunks)
 
 
-def _validate_sealed_snapshot_stream(stream: Any, filename: str) -> tuple[str, int]:
+def _validate_sealed_snapshot_stream(
+    stream: Any,
+    filename: str,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[str, int]:
     hasher = hashlib.sha256()
     total = 0
 
@@ -161,12 +175,51 @@ def _validate_sealed_snapshot_stream(stream: Any, filename: str) -> tuple[str, i
         raise VaultIntegrityError(f"Sealed snapshot payload has invalid magic: {filename}")
     hasher.update(payload_prefix)
     total += len(payload_prefix)
+    if max_bytes is not None and total > max_bytes:
+        raise VaultIntegrityError(
+            f"Backup archive exceeds maximum uncompressed size limit ({max_bytes} B)"
+        )
 
     while chunk := stream.read(_READ_CHUNK_BYTES):
-        hasher.update(chunk)
         total += len(chunk)
+        if max_bytes is not None and total > max_bytes:
+            raise VaultIntegrityError(
+                f"Backup archive exceeds maximum uncompressed size limit ({max_bytes} B)"
+            )
+        hasher.update(chunk)
 
     return hasher.hexdigest(), total
+
+
+def _validate_sealed_blob_stream(
+    stream: Any,
+    filename: str,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[str, int, str | None]:
+    hasher = hashlib.sha256()
+    prefix = _read_exact_stream_bytes(stream, _MIN_SEALED_PAYLOAD_BYTES)
+    format_error: str | None = None
+    if len(prefix) < _MIN_SEALED_PAYLOAD_BYTES:
+        format_error = f"Sealed blob payload is truncated: {filename}"
+    elif not prefix.startswith(SEAL_MAGIC):
+        format_error = f"Sealed blob payload has invalid magic: {filename}"
+    hasher.update(prefix)
+    total = len(prefix)
+    if max_bytes is not None and total > max_bytes:
+        raise VaultIntegrityError(
+            f"Backup archive exceeds maximum uncompressed size limit ({max_bytes} B)"
+        )
+
+    while chunk := stream.read(_READ_CHUNK_BYTES):
+        total += len(chunk)
+        if max_bytes is not None and total > max_bytes:
+            raise VaultIntegrityError(
+                f"Backup archive exceeds maximum uncompressed size limit ({max_bytes} B)"
+            )
+        hasher.update(chunk)
+
+    return hasher.hexdigest(), total, format_error
 
 
 def _validate_sealed_snapshot_bytes(raw: bytes, filename: str) -> None:
@@ -259,17 +312,34 @@ def _acquire_backup_lock(vault_dir: Path) -> int:
     except OSError as exc:
         raise VaultLockError(f"Failed to open vault lock {lock_path}: {exc}") from exc
     try:
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
         os.close(fd)
         raise VaultLockError(f"Vault is already locked: {lock_path}") from exc
     except OSError as exc:
         os.close(fd)
-        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EDEADLK):
             raise VaultLockError(f"Vault is already locked: {lock_path}") from exc
         raise VaultLockError(f"Failed to acquire vault lock: {exc}") from exc
     return fd
+
+
+def _release_backup_lock(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _atomic_write_tar_gz(output_path: Path, entries: list[tuple[str, bytes]]) -> tuple[int, str]:
@@ -287,7 +357,8 @@ def _atomic_write_tar_gz(output_path: Path, entries: list[tuple[str, bytes]]) ->
     tmp_path = parent / f".{output_path.name}.{secrets.token_hex(8)}.tmp"
     fd = os.open(tmp_path, _nofollow_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL), 0o600)
     try:
-        os.chmod(tmp_path, 0o600)
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
         with os.fdopen(fd, "wb") as raw_fh:
             fd = -1
             with (
@@ -310,7 +381,8 @@ def _atomic_write_tar_gz(output_path: Path, entries: list[tuple[str, bytes]]) ->
         if output_path.is_symlink():
             raise VaultError(f"Refusing to overwrite symlink output path: {output_path}")
         os.replace(tmp_path, output_path)
-        os.chmod(output_path, 0o600)
+        if os.name == "posix":
+            os.chmod(output_path, 0o600)
         _fsync_dir(parent)
     except BaseException:
         if fd >= 0:
@@ -373,11 +445,7 @@ def create_encrypted_backup(
             )
     finally:
         if lock_fd is not None:
-            try:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
+            _release_backup_lock(lock_fd)
 
     return {
         "output": str(resolved_output),
@@ -461,18 +529,31 @@ def _validate_manifest_payload(raw_manifest: bytes) -> tuple[str, dict[str, tupl
     return created_at, validated
 
 
-def _hash_stream_and_count(stream: Any) -> tuple[str, int]:
+def _hash_stream_and_count(stream: Any, *, max_bytes: int | None = None) -> tuple[str, int]:
     hasher = hashlib.sha256()
     total = 0
     while chunk := stream.read(_READ_CHUNK_BYTES):
-        hasher.update(chunk)
         total += len(chunk)
+        if max_bytes is not None and total > max_bytes:
+            raise VaultIntegrityError(
+                f"Backup archive exceeds maximum uncompressed size limit ({max_bytes} B)"
+            )
+        hasher.update(chunk)
     return hasher.hexdigest(), total
 
 
-def _verify_tar_members(tf: tarfile.TarFile) -> tuple[str, dict[str, tuple[str, int]], int]:
+def _verify_tar_members(
+    tf: tarfile.TarFile,
+    *,
+    max_members: int = MAX_ARCHIVE_MEMBERS,
+    max_uncompressed_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+) -> tuple[str, dict[str, tuple[str, int]], int]:
     seen_members: dict[str, tarfile.TarInfo] = {}
-    for member in tf.getmembers():
+    for member_count, member in enumerate(tf, start=1):
+        if member_count > max_members:
+            raise VaultIntegrityError(
+                f"Backup archive exceeds maximum member count ({max_members})"
+            )
         if member.issym() or member.islnk():
             raise VaultIntegrityError(
                 f"Symlinks and hardlinks are forbidden in backup archive: {member.name!r}"
@@ -510,6 +591,12 @@ def _verify_tar_members(tf: tarfile.TarFile) -> tuple[str, dict[str, tuple[str, 
     if extra := sorted(actual_data_names - manifest_names):
         raise VaultIntegrityError(f"Backup contains unmanifested file(s): {', '.join(extra)}")
 
+    declared_total = sum(size for _, size in manifest_files.values())
+    if declared_total > max_uncompressed_bytes:
+        raise VaultIntegrityError(
+            f"Backup archive exceeds maximum uncompressed size limit ({max_uncompressed_bytes} B)"
+        )
+
     total_bytes = 0
     for rel_name in sorted(manifest_names):
         expected_sha256, expected_size = manifest_files[rel_name]
@@ -521,15 +608,23 @@ def _verify_tar_members(tf: tarfile.TarFile) -> tuple[str, dict[str, tuple[str, 
         if rel_name == _KEY_MANIFEST_FILENAME and member.size > _MAX_KEY_MANIFEST_BYTES:
             raise VaultIntegrityError(f"{_KEY_MANIFEST_FILENAME} exceeds maximum allowed size")
 
+        remaining_budget = max_uncompressed_bytes - total_bytes
+        blob_format_error: str | None = None
         stream = tf.extractfile(member)
         if stream is None:
             raise VaultIntegrityError(f"Unable to read archive member: {rel_name}")
         with stream:
             if rel_name == _KEY_MANIFEST_FILENAME:
-                data = stream.read(_MAX_KEY_MANIFEST_BYTES + 1)
+                key_cap = min(_MAX_KEY_MANIFEST_BYTES, remaining_budget)
+                data = stream.read(key_cap + 1)
                 if len(data) > _MAX_KEY_MANIFEST_BYTES:
                     raise VaultIntegrityError(
                         f"{_KEY_MANIFEST_FILENAME} exceeds maximum allowed size"
+                    )
+                if len(data) > remaining_budget:
+                    raise VaultIntegrityError(
+                        "Backup archive exceeds maximum uncompressed size limit "
+                        f"({max_uncompressed_bytes} B)"
                     )
                 actual_size, actual_sha256 = len(data), hashlib.sha256(data).hexdigest()
                 try:
@@ -539,9 +634,22 @@ def _verify_tar_members(tf: tarfile.TarFile) -> tuple[str, dict[str, tuple[str, 
                         f"Corrupted {_KEY_MANIFEST_FILENAME} in backup: {exc}"
                     ) from exc
             elif _SNAPSHOT_RE.fullmatch(rel_name):
-                actual_sha256, actual_size = _validate_sealed_snapshot_stream(stream, rel_name)
+                actual_sha256, actual_size = _validate_sealed_snapshot_stream(
+                    stream,
+                    rel_name,
+                    max_bytes=remaining_budget,
+                )
+            elif _BLOB_MEMBER_RE.fullmatch(rel_name):
+                actual_sha256, actual_size, blob_format_error = _validate_sealed_blob_stream(
+                    stream,
+                    rel_name,
+                    max_bytes=remaining_budget,
+                )
             else:
-                actual_sha256, actual_size = _hash_stream_and_count(stream)
+                actual_sha256, actual_size = _hash_stream_and_count(
+                    stream,
+                    max_bytes=remaining_budget,
+                )
 
         if actual_size != expected_size:
             raise VaultIntegrityError(
@@ -549,13 +657,24 @@ def _verify_tar_members(tf: tarfile.TarFile) -> tuple[str, dict[str, tuple[str, 
             )
         if not hmac.compare_digest(actual_sha256, expected_sha256):
             raise VaultIntegrityError(f"SHA-256 mismatch for {rel_name}")
+        if blob_format_error is not None:
+            raise VaultIntegrityError(blob_format_error)
         total_bytes += actual_size
 
     return created_at, manifest_files, total_bytes
 
 
-def verify_encrypted_backup(archive_path: Path) -> dict[str, Any]:
+def verify_encrypted_backup(
+    archive_path: Path,
+    *,
+    max_members: int = MAX_ARCHIVE_MEMBERS,
+    max_uncompressed_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+) -> dict[str, Any]:
     """Safely verify a VaultDesk .tar.gz backup archive without extracting files to disk."""
+    if not _is_strict_int(max_members) or max_members < 1:
+        raise ValueError("max_members must be a positive integer")
+    if not _is_strict_int(max_uncompressed_bytes) or max_uncompressed_bytes < 1:
+        raise ValueError("max_uncompressed_bytes must be a positive integer")
     resolved_archive = Path(archive_path).expanduser()
     if resolved_archive.is_symlink():
         raise VaultError(f"Backup archive path must not be a symlink: {resolved_archive}")
@@ -572,7 +691,11 @@ def verify_encrypted_backup(archive_path: Path) -> dict[str, Any]:
             archive_sha256, _ = _hash_stream_and_count(archive_fh)
             archive_fh.seek(0)
             with tarfile.open(fileobj=archive_fh, mode="r:gz") as tf:
-                created_at, manifest_files, total_bytes = _verify_tar_members(tf)
+                created_at, manifest_files, total_bytes = _verify_tar_members(
+                    tf,
+                    max_members=max_members,
+                    max_uncompressed_bytes=max_uncompressed_bytes,
+                )
     except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
         raise VaultIntegrityError(f"Corrupted or invalid backup archive: {exc}") from exc
     finally:

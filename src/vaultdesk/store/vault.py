@@ -5,21 +5,27 @@ from __future__ import annotations
 import contextlib
 import csv
 import errno
-import fcntl
 import hashlib
 import hmac
 import io
 import json
 import os
 import re
+import secrets
 import sqlite3
 import struct
+import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import TracebackType
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from vaultdesk.crypto import (
     CryptoError,
@@ -36,6 +42,7 @@ from vaultdesk.crypto import (
 from vaultdesk.domain import (
     DeadlineUrgency,
     IcsDeadlineInput,
+    Money,
     classify_deadline,
     neutralize_csv_cell,
     render_deadlines_ics,
@@ -239,6 +246,8 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _fsync_dir(dir_path: Path) -> None:
+    if sys.platform == "win32":
+        return
     fd = os.open(dir_path, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -247,10 +256,20 @@ def _fsync_dir(dir_path: Path) -> None:
 
 
 def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
-    tmp_path = path.with_name(f"{path.name}.tmp")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    if path.is_symlink():
+        raise VaultIntegrityError(f"Refusing to overwrite symlink: {path}")
+    tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp_path, flags, mode)
     try:
-        os.chmod(tmp_path, mode)
+        if os.name == "posix":
+            os.chmod(tmp_path, mode)
         _write_all(fd, data)
         os.fsync(fd)
     except BaseException:
@@ -259,18 +278,30 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
             tmp_path.unlink(missing_ok=True)
         raise
     os.close(fd)
+    if path.is_symlink():
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise VaultIntegrityError(f"Refusing to overwrite symlink: {path}")
     os.replace(tmp_path, path)
     _fsync_dir(path.parent)
 
 
 def _acquire_lock(lock_path: Path) -> int:
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    if lock_path.is_symlink():
+        raise VaultLockError(f"Vault lock path must not be a symlink: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
     try:
-        os.chmod(lock_path, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.name == "posix":
+            os.chmod(lock_path, 0o600)
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         os.close(fd)
-        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EDEADLK):
             raise VaultLockError(f"Vault is already locked: {lock_path}") from exc
         raise VaultLockError(f"Failed to acquire vault lock: {exc}") from exc
     return fd
@@ -278,7 +309,12 @@ def _acquire_lock(lock_path: Path) -> int:
 
 def _release_lock(fd: int) -> None:
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        if sys.platform == "win32":
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
 
@@ -456,9 +492,7 @@ def _prepare_ledger_item(item: Mapping[str, object]) -> _PreparedLedgerEntry:
     raw_currency = item["currency"]
     if not isinstance(raw_currency, str):
         raise TypeError("currency must be a string")
-    norm_currency = raw_currency.strip().upper()
-    if not norm_currency:
-        raise ValueError("currency must be a non-empty string")
+    norm_currency = Money(cents=0, currency=raw_currency.strip().upper()).currency
 
     category = item.get("category", "uncategorized")
     memo = item.get("memo", "")
@@ -592,7 +626,7 @@ class VaultStore:
         self._blobs_dir = vault_dir / _BLOBS_DIRNAME
         self._audit_path = vault_dir / _AUDIT_FILENAME
         self._key_manifest_path = vault_dir / _KEY_MANIFEST_FILENAME
-        self._keys = keys
+        self._keys: VaultKeys | None = keys
         self._conn = conn
         self._lock_fd: int | None = lock_fd
         self._generation = generation
@@ -602,6 +636,12 @@ class VaultStore:
         self._pinned_audit_head_mac = pinned_audit_head_mac
         self._check_same_thread = check_same_thread
         self._closed = False
+
+    def _require_keys(self) -> VaultKeys:
+        self._ensure_open()
+        if self._keys is None:
+            raise VaultError("VaultStore is closed")
+        return self._keys
 
     @property
     def vault_dir(self) -> Path:
@@ -632,10 +672,11 @@ class VaultStore:
             raise VaultError("VaultStore is closed")
 
     def close(self) -> None:
-        """Close the in-memory SQLite connection and release the exclusive flock."""
+        """Close the in-memory SQLite connection, drop key references, and release file lock."""
         if self._closed:
             return
         self._closed = True
+        self._keys = None
         try:
             self._conn.close()
         finally:
@@ -655,11 +696,17 @@ class VaultStore:
     ) -> VaultStore:
         """Initialize a new encrypted vault directory and return an open VaultStore."""
         target_dir = Path(vault_dir)
+        if target_dir.is_symlink():
+            raise VaultError(f"Vault directory must not be a symlink: {target_dir}")
         target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(target_dir, 0o700)
+        if os.name == "posix":
+            os.chmod(target_dir, 0o700)
         blobs_dir = target_dir / _BLOBS_DIRNAME
+        if blobs_dir.is_symlink():
+            raise VaultError(f"Blobs directory must not be a symlink: {blobs_dir}")
         blobs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(blobs_dir, 0o700)
+        if os.name == "posix":
+            os.chmod(blobs_dir, 0o700)
 
         lock_fd = _acquire_lock(target_dir / _LOCK_FILENAME)
         conn: sqlite3.Connection | None = None
@@ -708,6 +755,8 @@ class VaultStore:
         """Open an existing encrypted vault, verify snapshot and audit chain, and return store."""
         target_dir = Path(vault_dir)
         key_path = target_dir / _KEY_MANIFEST_FILENAME
+        if target_dir.is_symlink() or key_path.is_symlink():
+            raise VaultError(f"Refusing to open symlinked vault path: {target_dir}")
         if not target_dir.is_dir() or not key_path.is_file():
             raise VaultError(f"Vault not found at {target_dir}")
 
@@ -725,6 +774,8 @@ class VaultStore:
                 raise VaultIntegrityError("No sealed vault snapshot found")
 
             latest_gen, latest_path = snapshots[-1]
+            if latest_path.is_symlink():
+                raise VaultIntegrityError(f"Sealed snapshot must not be a symlink: {latest_path}")
             try:
                 raw_snapshot = latest_path.read_bytes()
             except OSError as exc:
@@ -786,15 +837,21 @@ class VaultStore:
         return self._blobs_dir / f"{blob_id}.blob"
 
     def _write_encrypted_blob(self, blob_id: str, sha256_hex: str, raw_bytes: bytes) -> None:
+        keys = self._require_keys()
+        if self._blobs_dir.is_symlink():
+            raise VaultIntegrityError(f"Blobs directory must not be a symlink: {self._blobs_dir}")
         sealed = seal_bytes(
-            self._keys.k_blob,
+            keys.k_blob,
             raw_bytes,
             aad=_blob_aad(blob_id, sha256_hex),
         )
         _atomic_write_bytes(self._blob_path(blob_id), sealed, mode=0o600)
 
     def _read_and_verify_blob(self, blob_id: str, expected_sha256: str) -> bytes:
+        keys = self._require_keys()
         blob_path = self._blob_path(blob_id)
+        if blob_path.is_symlink():
+            raise VaultIntegrityError(f"Encrypted blob must not be a symlink: {blob_id}")
         if not blob_path.is_file():
             raise VaultIntegrityError(f"Missing encrypted blob: {blob_id}")
         try:
@@ -804,7 +861,7 @@ class VaultStore:
 
         try:
             plaintext = open_bytes(
-                self._keys.k_blob,
+                keys.k_blob,
                 sealed,
                 aad=_blob_aad(blob_id, expected_sha256),
             )
@@ -818,10 +875,11 @@ class VaultStore:
 
     def _reload_from_last_snapshot(self) -> None:
         """Reload the in-memory SQLite DB from the last valid sealed snapshot on disk."""
+        keys = self._require_keys()
         snap_path = _snapshot_path(self._vault_dir, self._generation)
         raw_snapshot = snap_path.read_bytes()
         _, db_bytes = _unpack_snapshot(
-            self._keys.k_db,
+            keys.k_db,
             raw_snapshot,
             expected_generation=self._generation,
         )
@@ -840,12 +898,13 @@ class VaultStore:
 
     def _commit_snapshot(self, *, action: str, payload: Mapping[str, object]) -> None:
         """Execute steps 2-5 of the crash-safe atomic generational commit protocol."""
+        keys = self._require_keys()
         prev_gen = self._generation
         try:
             next_seq = self._audit_seq + 1
             entry = append_audit_entry(
                 self._audit_path,
-                self._keys.k_audit,
+                keys.k_audit,
                 seq=next_seq,
                 action=action,
                 payload_hash=hash_audit_payload(payload),
@@ -859,7 +918,7 @@ class VaultStore:
 
             next_gen = prev_gen + 1
             packed = _pack_snapshot(
-                self._keys.k_db,
+                keys.k_db,
                 db_bytes,
                 generation=next_gen,
                 audit_seq=entry.seq,
@@ -894,16 +953,14 @@ class VaultStore:
         deadlines: Sequence[tuple[str, str, str, str]] = (),
     ) -> DocumentRecord:
         """Encrypt and store a document, index it in FTS5, record deadlines, and seal snapshot."""
-        self._ensure_open()
+        keys = self._require_keys()
         if not isinstance(raw_bytes, bytes):
             raise TypeError("raw_bytes must be bytes")
         if amount_cents is not None:
             _validate_amount_cents(amount_cents)
         norm_currency: str | None = None
         if currency is not None:
-            norm_currency = currency.strip().upper()
-            if not norm_currency:
-                raise ValueError("currency must be non-empty when provided")
+            norm_currency = Money(cents=0, currency=currency.strip().upper()).currency
 
         validated_deadlines: list[tuple[str, str, str, str]] = []
         for due_date, label, kind, source_excerpt in deadlines:
@@ -922,64 +979,72 @@ class VaultStore:
         norm_tags = _validate_and_normalize_tags(tags)
         tags_json = json.dumps(list(norm_tags), ensure_ascii=False)
         tags_fts = " ".join(norm_tags)
-        blob_id = hmac_blob_id(self._keys.k_id, sha256_hex)
+        blob_id = hmac_blob_id(keys.k_id, sha256_hex)
         created_at = utc_now_iso()
 
         # Step 1: persist encrypted blob atomically before DB commit & snapshot seal.
+        blob_path = self._blob_path(blob_id)
+        blob_existed = blob_path.exists()
         self._write_encrypted_blob(blob_id, sha256_hex, raw_bytes)
 
-        with self._conn:
-            cursor = self._conn.execute(
-                """
-                INSERT INTO documents (
-                    sha256, blob_id, filename, mime_type, size_bytes,
-                    extracted_text, tags_json, amount_cents, currency, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sha256_hex,
-                    blob_id,
-                    safe_filename,
-                    mime_type,
-                    len(raw_bytes),
-                    extracted_text,
-                    tags_json,
-                    amount_cents,
-                    norm_currency,
-                    created_at,
-                ),
-            )
-            doc_id = cursor.lastrowid
-            assert doc_id is not None
+        try:
+            with self._conn:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO documents (
+                        sha256, blob_id, filename, mime_type, size_bytes,
+                        extracted_text, tags_json, amount_cents, currency, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sha256_hex,
+                        blob_id,
+                        safe_filename,
+                        mime_type,
+                        len(raw_bytes),
+                        extracted_text,
+                        tags_json,
+                        amount_cents,
+                        norm_currency,
+                        created_at,
+                    ),
+                )
+                doc_id = cursor.lastrowid
+                assert doc_id is not None
 
-            self._conn.execute(
-                """
-                INSERT INTO documents_fts (doc_id, filename, tags, extracted_text)
-                VALUES (?, ?, ?, ?)
-                """,
-                (doc_id, safe_filename, tags_fts, extracted_text),
-            )
-
-            for due_date, label, kind, source_excerpt in validated_deadlines:
                 self._conn.execute(
                     """
-                    INSERT INTO deadlines (
-                        doc_id, due_date, label, kind, status, source_excerpt, created_at
-                    ) VALUES (?, ?, ?, ?, 'open', ?, ?)
+                    INSERT INTO documents_fts (doc_id, filename, tags, extracted_text)
+                    VALUES (?, ?, ?, ?)
                     """,
-                    (doc_id, due_date, label, kind, source_excerpt, created_at),
+                    (doc_id, safe_filename, tags_fts, extracted_text),
                 )
 
-        self._commit_snapshot(
-            action="add_document",
-            payload={
-                "doc_id": doc_id,
-                "sha256": sha256_hex,
-                "blob_id": blob_id,
-                "size_bytes": len(raw_bytes),
-                "deadline_count": len(validated_deadlines),
-            },
-        )
+                for due_date, label, kind, source_excerpt in validated_deadlines:
+                    self._conn.execute(
+                        """
+                        INSERT INTO deadlines (
+                            doc_id, due_date, label, kind, status, source_excerpt, created_at
+                        ) VALUES (?, ?, ?, ?, 'open', ?, ?)
+                        """,
+                        (doc_id, due_date, label, kind, source_excerpt, created_at),
+                    )
+
+            self._commit_snapshot(
+                action="add_document",
+                payload={
+                    "doc_id": doc_id,
+                    "sha256": sha256_hex,
+                    "blob_id": blob_id,
+                    "size_bytes": len(raw_bytes),
+                    "deadline_count": len(validated_deadlines),
+                },
+            )
+        except BaseException:
+            if not blob_existed:
+                with contextlib.suppress(OSError):
+                    blob_path.unlink(missing_ok=True)
+            raise
 
         record = self.get_document(doc_id)
         assert record is not None
@@ -1185,9 +1250,9 @@ class VaultStore:
         self._ensure_open()
         validated_cents = _validate_amount_cents(amount_cents)
         iso_date = _validate_iso_date(entry_date, "entry_date")
-        norm_currency = currency.strip().upper()
-        if not norm_currency:
-            raise ValueError("currency must be a non-empty string")
+        if not isinstance(currency, str):
+            raise TypeError("currency must be a string")
+        norm_currency = Money(cents=0, currency=currency.strip().upper()).currency
 
         idempotency_key = _ledger_idempotency_key(
             iso_date,
@@ -1501,23 +1566,36 @@ class VaultStore:
         return True
 
     def verify(self) -> VerificationReport:
-        """Run full cryptographic, SQLite, blob, snapshot, and audit-chain verification."""
-        self._ensure_open()
+        """Run full cryptographic, SQLite, FTS5, key manifest, blob, snapshot, and audit checks."""
+        keys = self._require_keys()
+
+        if self._key_manifest_path.is_symlink() or not self._key_manifest_path.is_file():
+            raise VaultIntegrityError("Key manifest vault.key.json is missing or a symlink")
+        try:
+            KeyManifest.from_json(self._key_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, CryptoError) as exc:
+            raise VaultIntegrityError(f"Key manifest vault.key.json is corrupted: {exc}") from exc
 
         quick_rows = self._conn.execute("PRAGMA quick_check;").fetchall()
         quick_values = [str(row[0]) for row in quick_rows]
         if quick_values != ["ok"]:
             raise VaultIntegrityError(f"SQLite quick_check failed: {quick_values!r}")
 
+        try:
+            self._conn.execute("INSERT INTO documents_fts(documents_fts) VALUES('integrity-check')")
+            self._conn.commit()
+        except sqlite3.DatabaseError as exc:
+            raise VaultIntegrityError(f"SQLite FTS5 integrity-check failed: {exc}") from exc
+
         snap_path = _snapshot_path(self._vault_dir, self._generation)
-        if not snap_path.is_file():
+        if snap_path.is_symlink() or not snap_path.is_file():
             raise VaultIntegrityError(f"Active sealed snapshot missing: {snap_path.name}")
         try:
             raw_snapshot = snap_path.read_bytes()
         except OSError as exc:
             raise VaultIntegrityError(f"Unable to read sealed snapshot: {exc}") from exc
         header, _ = _unpack_snapshot(
-            self._keys.k_db,
+            keys.k_db,
             raw_snapshot,
             expected_generation=self._generation,
         )
@@ -1525,6 +1603,13 @@ class VaultStore:
         doc_rows = self._conn.execute(
             "SELECT id, sha256, blob_id FROM documents ORDER BY id ASC"
         ).fetchall()
+        fts_count_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM documents_fts").fetchone()
+        fts_count = int(fts_count_row["cnt"]) if fts_count_row is not None else 0
+        if fts_count != len(doc_rows):
+            raise VaultIntegrityError(
+                f"FTS5 index count mismatch: {fts_count} indexed vs {len(doc_rows)} documents"
+            )
+
         blobs_checked = 0
         for row in doc_rows:
             self._read_and_verify_blob(str(row["blob_id"]), str(row["sha256"]))
@@ -1532,7 +1617,7 @@ class VaultStore:
 
         audit_res = verify_audit_log(
             self._audit_path,
-            self._keys.k_audit,
+            keys.k_audit,
             pinned_seq=header.audit_seq,
             pinned_head_mac=header.audit_head_mac,
         )

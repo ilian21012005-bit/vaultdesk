@@ -247,6 +247,10 @@ class HardenedLocalMiddleware:
             headers_map.get("origin"), self.allowed_origins
         ):
             return JSONResponse({"error": "Invalid Origin header"}, status_code=403)
+        if method in STATE_CHANGING_METHODS:
+            fetch_site = (headers_map.get("sec-fetch-site") or "").strip().lower()
+            if fetch_site and fetch_site not in {"same-origin", "none"}:
+                return JSONResponse({"error": "Cross-site request rejected"}, status_code=403)
         if method in _BODY_CAP_METHODS:
             raw_cl = headers_map.get("content-length")
             if raw_cl is not None:
@@ -443,7 +447,10 @@ class _VaultWebHandlers:
                 return None, b""
             return doc, self.store.read_document_bytes(doc_id)
 
-        doc, raw_bytes = await self._run_store(_fetch_bytes)
+        try:
+            doc, raw_bytes = await self._run_store(_fetch_bytes)
+        except VaultIntegrityError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
         if doc is None:
             return JSONResponse({"error": "Document not found"}, status_code=404)
         safe_name = safe_ascii_attachment_filename(doc.filename)

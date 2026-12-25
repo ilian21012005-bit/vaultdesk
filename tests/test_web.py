@@ -862,3 +862,40 @@ def test_patch_and_json_endpoints_content_type_size_cap_and_control_chars(web_ct
             ).status_code
             == 422
         )
+
+
+def test_web_sec_fetch_site_extra_headers_and_corrupt_blob_download_409(web_ctx) -> None:
+    store, auth_state, client = web_ctx
+    headers = _authenticate(client, auth_state)
+
+    # Extra defense-in-depth headers present
+    r_ov = client.get("/api/overview")
+    assert r_ov.status_code == 200
+    assert r_ov.headers.get("cross-origin-resource-policy") == "same-origin"
+    assert "camera=()" in r_ov.headers.get("permissions-policy", "")
+
+    # Cross-site Sec-Fetch-Site blocked on mutating request
+    r_cross = client.post(
+        "/api/verify",
+        headers={**headers, "Sec-Fetch-Site": "cross-site"},
+    )
+    assert r_cross.status_code == 403
+    assert "Cross-site" in r_cross.json()["error"]
+
+    # Corrupt encrypted blob on disk -> download returns 409 Conflict (not 500)
+    r_up = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("note.txt", b"secret note body", "text/plain")},
+    )
+    assert r_up.status_code == 201
+    doc_id = r_up.json()["document"]["id"]
+    doc = store.get_document(doc_id)
+    assert doc is not None
+    blob_path = store.vault_dir / "blobs" / f"{doc.blob_id}.blob"
+    raw = bytearray(blob_path.read_bytes())
+    raw[-1] ^= 0xFF
+    blob_path.write_bytes(bytes(raw))
+
+    r_dl = client.get(f"/api/documents/{doc_id}/download")
+    assert r_dl.status_code == 409

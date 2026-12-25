@@ -1331,3 +1331,96 @@ def test_verify_encrypted_backup_hardening_regressions(tmp_path: Path) -> None:
         _repack_with_manifest_update(bad_canon_arc, _make_non_canon)
         with pytest.raises(VaultIntegrityError):
             verify_encrypted_backup(bad_canon_arc)
+
+
+def test_store_hardening_close_clears_keys_iso_currency_and_verify_checks(
+    tmp_path: Path,
+) -> None:
+    vault_dir = tmp_path / "vault"
+    store = _init_fast(vault_dir)
+    try:
+        # Strict ISO-4217 currency validation in store methods
+        with pytest.raises(ValueError, match="ISO-4217"):
+            store.add_document(
+                b"bad-ccy", "inv.txt", "text/plain", "text", amount_cents=100, currency="EURO"
+            )
+        with pytest.raises(ValueError, match="ISO-4217"):
+            store.add_ledger_entry("2026-11-01", "Shop", -100, "INVALID")
+        with pytest.raises(ValueError, match="ISO-4217"):
+            store.add_ledger_entries_batch(
+                [
+                    {
+                        "entry_date": "2026-11-01",
+                        "payee": "Shop",
+                        "amount_cents": -100,
+                        "currency": "12",
+                    }
+                ]
+            )
+
+        # Add valid doc, then verify catches deleted/corrupted vault.key.json
+        store.add_document(b"valid-doc", "valid.txt", "text/plain", "searchable content")
+        assert store.verify().ok is True
+
+        key_path = vault_dir / "vault.key.json"
+        saved_key = key_path.read_text(encoding="utf-8")
+        key_path.write_text("{corrupt", encoding="utf-8")
+        with pytest.raises(VaultIntegrityError, match=r"vault\.key\.json"):
+            store.verify()
+        key_path.write_text(saved_key, encoding="utf-8")
+        assert store.verify().ok is True
+
+        # Verify catches FTS5 index desynchronization
+        store._conn.execute("DELETE FROM documents_fts")
+        store._conn.commit()
+        with pytest.raises(VaultIntegrityError, match="FTS5"):
+            store.verify()
+    finally:
+        store.close()
+
+    # Closing clears in-memory key reference
+    assert store._keys is None
+
+
+def test_backup_verify_rejects_gzip_bomb_member_cap_and_bad_blob_magic(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    with _init_fast(vault_dir) as store:
+        store.add_document(b"real-payload", "doc.txt", "text/plain", "hello")
+
+    good = tmp_path / "good.tar.gz"
+    create_encrypted_backup(vault_dir, good)
+
+    # 1. Member count cap enforced
+    with pytest.raises(VaultIntegrityError, match="maximum member count"):
+        verify_encrypted_backup(good, max_members=1)
+
+    # 2. Uncompressed byte cap (gzip bomb defense) enforced
+    with pytest.raises(VaultIntegrityError, match="maximum uncompressed size"):
+        verify_encrypted_backup(good, max_uncompressed_bytes=64)
+
+    # 3. Corrupted blob magic (non-VD01 payload even with matching manifest SHA-256) rejected
+    bad_blob_arc = tmp_path / "bad-blob-magic.tar.gz"
+    with tarfile.open(good, "r:gz") as src_tf:
+        members = []
+        for m in src_tf.getmembers():
+            fh = src_tf.extractfile(m)
+            members.append((m, fh.read() if fh is not None else b""))
+
+    blob_name = next(info.name for info, _ in members if info.name.startswith("blobs/"))
+    fake_blob = b"XXXX" + b"\x00" * 64
+    fake_sha = hashlib.sha256(fake_blob).hexdigest()
+    with tarfile.open(bad_blob_arc, "w:gz") as dst_tf:
+        for info, data in members:
+            if info.name == blob_name:
+                out_data = fake_blob
+            elif info.name == BACKUP_MANIFEST_FILENAME:
+                obj = json.loads(data.decode("utf-8"))
+                obj["files"][blob_name] = {"sha256": fake_sha, "size": len(fake_blob)}
+                out_data = json.dumps(obj).encode("utf-8")
+            else:
+                out_data = data
+            info.size = len(out_data)
+            dst_tf.addfile(info, io.BytesIO(out_data))
+
+    with pytest.raises(VaultIntegrityError, match="invalid magic"):
+        verify_encrypted_backup(bad_blob_arc)

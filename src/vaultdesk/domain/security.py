@@ -7,7 +7,9 @@ import unicodedata
 
 _RE_FTS5_TOKEN = re.compile(r"\w+(?:[-.]\w+)*", flags=re.UNICODE)
 _RE_PATH_SPLIT = re.compile(r"[/\\]")
-_CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n", "\v", "\f")
+_CSV_FORMULA_OPERATORS: tuple[str, ...] = ("=", "+", "-", "@")
+_CSV_LEADING_WS = " \t\r\n\v\f"
 _DEFAULT_FILENAME = "unnamed.bin"
 
 
@@ -53,8 +55,13 @@ def neutralize_csv_cell(value: str) -> str:
         raise TypeError(f"value must be str, got {type(value).__name__}")
     if not value:
         return value
-    stripped = value.lstrip(" ")
-    if value.startswith(_CSV_FORMULA_PREFIXES) or stripped.startswith(_CSV_FORMULA_PREFIXES):
+    stripped_spaces = value.lstrip(" ")
+    stripped_all_ws = value.lstrip(_CSV_LEADING_WS)
+    if (
+        value.startswith(_CSV_FORMULA_PREFIXES)
+        or stripped_spaces.startswith(_CSV_FORMULA_PREFIXES)
+        or stripped_all_ws.startswith(_CSV_FORMULA_OPERATORS)
+    ):
         return f"'{value}"
     return value
 

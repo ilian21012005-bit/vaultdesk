@@ -684,3 +684,10 @@ def test_backup_and_verify_backup_cli(
     assert rc_bad == 1
     assert bad_res["ok"] is False
     assert len(bad_res["errors"]) == 1
+
+
+def test_cli_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = main(["--version"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "0.3.0" in out

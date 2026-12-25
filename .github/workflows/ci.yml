@@ -5,9 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   quality-and-tests:
@@ -15,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install PDF sandbox dependencies
         run: |
@@ -23,7 +28,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap poppler-utils
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
@@ -37,13 +42,15 @@ jobs:
         run: uv sync --extra dev --frozen
 
       - name: Run ruff check
-        run: uvx ruff@0.17.5 check src tests
+        run: uvx ruff@0.17.6 check src tests
 
       - name: Run ruff format check
-        run: uvx ruff@0.17.5 format --check src tests
+        run: uvx ruff@0.17.6 format --check src tests
 
-      - name: Run ty check
-        run: uvx ty@0.0.101 check src tests
+      - name: Run ty check (Linux & Windows targets)
+        run: |
+          uvx ty@0.0.108 check --python-platform linux src tests
+          uvx ty@0.0.108 check --python-platform win32 src tests
 
       - name: Run pytest
         run: uv run pytest -v
@@ -53,11 +60,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v2
+      - name: Run Gitleaks (full git history + working tree)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}" -o "${tmp_dir}/${archive}"
+          echo "${GITLEAKS_SHA256}  ${tmp_dir}/${archive}" | sha256sum -c -
+          tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir" gitleaks
+          "${tmp_dir}/gitleaks" git --no-banner --redact --verbose --log-opts="--no-textconv --all" .
+          "${tmp_dir}/gitleaks" dir --no-banner --redact --verbose .

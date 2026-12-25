@@ -37,7 +37,7 @@ VaultDesk is engineered around strict defense-in-depth with zero background daem
 - **Tamper-Evident Audit Log**:
   - Every mutation appends an **HMAC-SHA256** chained entry to `audit.jsonl`, cross-pinned in the sealed snapshot header.
 - **Portable Encrypted Backups**:
-  - `vaultdesk backup` / `GET /api/export/backup.tar.gz` packages only ciphertext snapshots, `vault.key.json`, ciphertext blobs, and `audit.jsonl` with a deterministic `0600` `.tar.gz` and SHA-256 `backup-manifest.json`. `vaultdesk verify-backup` validates every member in memory without disk extraction, blocking symlinks, hardlinks, devices, path traversal, and tampering.
+  - `vaultdesk backup` / `GET /api/export/backup.tar.gz` packages only ciphertext snapshots, `vault.key.json`, ciphertext blobs, and `audit.jsonl` with a deterministic `0600` `.tar.gz` and SHA-256 `backup-manifest.json`. `vaultdesk verify-backup` validates every member in memory without disk extraction, blocking symlinks, hardlinks, devices, path traversal, gzip bombs (member & uncompressed byte caps), invalid `VD01` blob headers, and tampering.
 - **Sandboxed PDF Extraction**:
   - `pdftotext` executes inside an isolated `bwrap` + `prlimit` sandbox (`--unshare-all`, read-only bind, `--die-with-parent`, isolated process group, strict output byte and time limits).
 - **Exact Financial Arithmetic**:

@@ -173,7 +173,16 @@ def append_audit_entry(
     )
     encoded = entry.to_json_line().encode("ascii")
 
-    fd = os.open(audit_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    if audit_path.is_symlink():
+        raise VaultIntegrityError(f"Refusing to append to symlinked audit log: {audit_path}")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(audit_path, flags, 0o600)
     try:
         _write_all(fd, encoded)
         os.fsync(fd)
@@ -193,6 +202,9 @@ def verify_audit_log(
     """Verify the entire audit.jsonl HMAC chain and compare against the pinned snapshot head."""
     if not _is_strict_int(pinned_seq) or pinned_seq < 0:
         raise VaultIntegrityError("Invalid pinned audit sequence number")
+
+    if audit_path.is_symlink():
+        raise VaultIntegrityError(f"Audit log must not be a symlink: {audit_path}")
 
     if not audit_path.exists():
         if pinned_seq > 0:

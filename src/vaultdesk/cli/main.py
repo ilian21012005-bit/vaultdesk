@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from vaultdesk import __version__
 from vaultdesk.crypto import CryptoError, KdfParams, disable_core_dumps
 from vaultdesk.domain import Money, parse_money
 from vaultdesk.ingest import FileTooLargeError, IngestError, ingest_bytes
@@ -113,6 +114,8 @@ def _emit_error(message: str, *, as_json: bool) -> None:
 def _atomic_write_text(path: Path, text: str) -> int:
     data = text.encode("utf-8")
     target = path.expanduser()
+    if target.is_symlink():
+        raise CliRuntimeError(f"Refusing to overwrite symlink output path: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -124,7 +127,8 @@ def _atomic_write_text(path: Path, text: str) -> int:
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            os.chmod(tmp_path, 0o600)
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -409,6 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Local-first encrypted document vault & financial/deadline tracker.",
         allow_abbrev=False,
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     _add_global_flags(parser, suppress_defaults=False)
 
     subparsers = parser.add_subparsers(dest="command", required=True)
