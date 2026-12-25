@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import dataclasses
-import resource
+import sys
 from unittest import mock
+
+if sys.platform != "win32":
+    import resource
 
 import pytest
 
@@ -57,8 +60,12 @@ def test_kdf_params_fast_and_dict_roundtrip() -> None:
     "kwargs",
     [
         {"memory_cost": 512},
+        {"memory_cost": 512 * 1024 + 1},
         {"iterations": 0},
+        {"iterations": 17},
         {"lanes": 0},
+        {"lanes": 17},
+        {"memory_cost": 512 * 1024, "iterations": 16},
         {"length": 16},
         {"memory_cost": 1024, "lanes": 256},
         {"memory_cost": True},
@@ -392,5 +399,39 @@ def test_manifest_aad_binds_ciphertext_against_none_aad() -> None:
 
 def test_disable_core_dumps() -> None:
     assert isinstance(disable_core_dumps(), bool)
-    with mock.patch.object(resource, "setrlimit", side_effect=OSError("denied")):
-        assert disable_core_dumps() is False
+    if sys.platform != "win32":
+        with mock.patch.object(resource, "setrlimit", side_effect=OSError("denied")):
+            assert disable_core_dumps() is False
+
+
+def test_key_manifest_rejects_argon2_dos_upper_bounds() -> None:
+    params = KdfParams.fast_for_tests()
+    manifest, _ = create_key_manifest("pass-123", params)
+    raw = manifest.to_dict()
+
+    for field, bad_val in (
+        ("memory_cost", 512 * 1024 + 1),
+        ("iterations", 17),
+        ("lanes", 17),
+    ):
+        tampered = dict(raw)
+        tampered_kdf = dict(params.to_dict())
+        tampered_kdf[field] = bad_val
+        tampered["kdf_params"] = tampered_kdf
+        with pytest.raises(CryptoError, match="kdf_params"):
+            KeyManifest.from_dict(tampered)
+
+    # Product cap (memory_cost * iterations <= 4 MiB-passes) enforced in manifest
+    tampered_prod = dict(raw)
+    tampered_prod["kdf_params"] = {
+        "memory_cost": 512 * 1024,
+        "iterations": 16,
+        "lanes": 4,
+        "length": 32,
+    }
+    with pytest.raises(CryptoError, match="kdf_params"):
+        KeyManifest.from_dict(tampered_prod)
+
+    # Boundary valid product succeeds
+    valid_boundary = KdfParams(memory_cost=256 * 1024, iterations=16, lanes=4)
+    assert valid_boundary.memory_cost * valid_boundary.iterations == 4 * 1024 * 1024

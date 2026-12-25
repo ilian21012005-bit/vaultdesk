@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-25
+
+### Security
+- **Argon2id DoS Upper Bounds (`crypto/engine.py`)**: Enforced strict upper bounds on `KdfParams` (`memory_cost <= 512 MiB`, `iterations <= 16`, `lanes <= 16`, `memory_cost * iterations <= 4 GiB-passes`) to block memory/CPU exhaustion attacks via tampered `vault.key.json` manifests.
+- **CSV Formula Injection Hardening (`domain/security.py`)**: Extended `neutralize_csv_cell()` to neutralize leading newline/vertical-tab/form-feed formula bypasses (`\n=`, ` \n=`, `\v+`, `\f@`).
+- **Backup Archive Gzip-Bomb & Blob Magic Verification (`store/backup.py`)**: Wrapped `gzip.GzipFile` in a byte-counting sequential reader (`_BoundedGzipReader`) with single-pass streaming `tarfile` verification (`r|`), rejecting decompression bombs, sparse (`GNUTYPE_SPARSE`) or negative-size members, member count caps (`MAX_ARCHIVE_MEMBERS = 10_000`), and uncompressed byte caps (`MAX_ARCHIVE_UNCOMPRESSED_BYTES = 1 GiB`) before decompressing past the cap, plus stream-verified `VD01` sealed magic on every `blobs/*.blob` member.
+- **Symlink & Atomic-Write Hardening (`store/vault.py`, `store/audit.py`, `cli/main.py`)**: Added explicit symlink rejection, `O_NOFOLLOW`/`O_BINARY` regular-file readers with size caps (`_read_regular_nofollow`) across `open_vault()`, `verify()`, `rotate_passphrase()`, blobs, and `audit.jsonl`; switched `VaultStore` atomic writes to randomized `O_CREAT | O_EXCL | O_NOFOLLOW` temp files; cleared in-memory `VaultKeys` references on `VaultStore.close()`; cleaned up newly written orphan blobs when document insertion fails.
+- **Enhanced Vault Verification & Store Validation (`store/vault.py`)**: `VaultStore.verify()` now also checks `vault.key.json` integrity, SQLite FTS5 `integrity-check`, and `documents`/`documents_fts` row-count parity; enforced strict ISO-4217 currency validation in `add_document()`, `add_ledger_entry()`, and `add_ledger_entries_batch()`.
+- **Web API Defense-in-Depth (`web/security.py`, `web/server.py`)**: Added `Cross-Origin-Resource-Policy: same-origin` and `Permissions-Policy` headers, case-insensitive `Host` matching, duplicate `Host`/`Content-Length` rejection (`400`), strict `Sec-Fetch-Site: same-origin` enforcement when present on state-changing requests, and `409 Conflict` mapping for corrupted-blob downloads.
+
+### Added
+- **Cross-Platform Guards & CLI Polish**: Added `vaultdesk --version`, guarded POSIX-only primitives (`fcntl`, `resource`, `os.killpg`, `os.fchmod`) for clean Windows import/execution/typechecking alongside full Linux `bwrap`/`fcntl` isolation.
+
+### Fixed
+- **CI `gitleaks` Job & Actions Deprecations (`.github/workflows/ci.yml`)**: Replaced `gitleaks/gitleaks-action@v2` (which failed with `fatal: ambiguous argument '<root>^..HEAD'` on root-commit pushes and HTTP 403 `Resource not accessible by integration` on pull requests without `pull-requests: read`) with a SHA-256-verified official `gitleaks v8.30.1` CLI scan of full git history and working tree; pinned `actions/checkout@v7.0.1` and `astral-sh/setup-uv@v10.4.2`.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

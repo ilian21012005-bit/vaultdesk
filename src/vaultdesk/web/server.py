@@ -247,6 +247,10 @@ class HardenedLocalMiddleware:
             headers_map.get("origin"), self.allowed_origins
         ):
             return JSONResponse({"error": "Invalid Origin header"}, status_code=403)
+        if method in STATE_CHANGING_METHODS:
+            fetch_site = (headers_map.get("sec-fetch-site") or "").strip().lower()
+            if fetch_site and fetch_site != "same-origin":
+                return JSONResponse({"error": "Cross-site request rejected"}, status_code=403)
         if method in _BODY_CAP_METHODS:
             raw_cl = headers_map.get("content-length")
             if raw_cl is not None:
@@ -265,9 +269,13 @@ class HardenedLocalMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers_map = {
-            k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])
-        }
+        headers_map: dict[str, str] = {}
+        duplicate_critical_header: str | None = None
+        for raw_k, raw_v in scope.get("headers", []):
+            key = raw_k.decode("latin-1").lower()
+            if key in {"host", "content-length"} and key in headers_map:
+                duplicate_critical_header = key
+            headers_map[key] = raw_v.decode("latin-1")
         response_started = False
 
         async def send_with_security_headers(message: Message) -> None:
@@ -283,6 +291,13 @@ class HardenedLocalMiddleware:
                     existing.append((name.encode("latin-1"), value.encode("latin-1")))
                 message = {**message, "headers": existing}
             await send(message)
+
+        if duplicate_critical_header is not None:
+            dup_resp = JSONResponse(
+                {"error": f"Duplicate {duplicate_critical_header} header"}, status_code=400
+            )
+            await dup_resp(scope, receive, send_with_security_headers)
+            return
 
         method = str(scope.get("method", "GET")).upper()
         if err_resp := self._validate_request_headers(method, headers_map):
@@ -443,7 +458,10 @@ class _VaultWebHandlers:
                 return None, b""
             return doc, self.store.read_document_bytes(doc_id)
 
-        doc, raw_bytes = await self._run_store(_fetch_bytes)
+        try:
+            doc, raw_bytes = await self._run_store(_fetch_bytes)
+        except VaultIntegrityError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
         if doc is None:
             return JSONResponse({"error": "Document not found"}, status_code=404)
         safe_name = safe_ascii_attachment_filename(doc.filename)

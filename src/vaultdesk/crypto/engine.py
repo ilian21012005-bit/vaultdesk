@@ -8,9 +8,12 @@ import hashlib
 import hmac
 import json
 import os
-import resource
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+if sys.platform != "win32":
+    import resource
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -25,6 +28,10 @@ GCM_TAG_SIZE = 16
 SEAL_MAGIC = b"VD01"
 KEY_MANIFEST_VERSION = 1
 KDF_ALGORITHM = "argon2id"
+MAX_KDF_MEMORY_COST = 512 * 1024
+MAX_KDF_ITERATIONS = 16
+MAX_KDF_LANES = 16
+MAX_KDF_WORK_PRODUCT = 4 * 1024 * 1024
 
 _HKDF_SALT = b"vaultdesk-hkdf-v1"
 _INFO_DB = b"vaultdesk:db"
@@ -58,16 +65,28 @@ class KdfParams:
     length: int = KEY_SIZE
 
     def __post_init__(self) -> None:
-        if not _is_strict_int(self.memory_cost) or self.memory_cost < 1024:
-            raise ValueError("memory_cost must be an integer >= 1024")
-        if not _is_strict_int(self.iterations) or self.iterations < 1:
-            raise ValueError("iterations must be an integer >= 1")
-        if not _is_strict_int(self.lanes) or self.lanes < 1:
-            raise ValueError("lanes must be an integer >= 1")
+        if (
+            not _is_strict_int(self.memory_cost)
+            or self.memory_cost < 1024
+            or self.memory_cost > MAX_KDF_MEMORY_COST
+        ):
+            raise ValueError(
+                f"memory_cost must be an integer between 1024 and {MAX_KDF_MEMORY_COST}"
+            )
+        if (
+            not _is_strict_int(self.iterations)
+            or self.iterations < 1
+            or self.iterations > MAX_KDF_ITERATIONS
+        ):
+            raise ValueError(f"iterations must be an integer between 1 and {MAX_KDF_ITERATIONS}")
+        if not _is_strict_int(self.lanes) or self.lanes < 1 or self.lanes > MAX_KDF_LANES:
+            raise ValueError(f"lanes must be an integer between 1 and {MAX_KDF_LANES}")
         if not _is_strict_int(self.length) or self.length != KEY_SIZE:
             raise ValueError(f"length must be {KEY_SIZE}")
         if self.memory_cost < 8 * self.lanes:
             raise ValueError("memory_cost must be at least 8 * lanes")
+        if self.memory_cost * self.iterations > MAX_KDF_WORK_PRODUCT:
+            raise ValueError(f"memory_cost * iterations must be <= {MAX_KDF_WORK_PRODUCT}")
 
     @classmethod
     def fast_for_tests(cls) -> KdfParams:
@@ -457,6 +476,8 @@ def verify_audit_mac(
 
 def disable_core_dumps() -> bool:
     """Best-effort attempt to disable OS core dumps for the current process."""
+    if sys.platform == "win32":
+        return False
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     except OSError, ValueError:

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -173,7 +174,16 @@ def append_audit_entry(
     )
     encoded = entry.to_json_line().encode("ascii")
 
-    fd = os.open(audit_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    if audit_path.is_symlink():
+        raise VaultIntegrityError(f"Refusing to append to symlinked audit log: {audit_path}")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(audit_path, flags, 0o600)
     try:
         _write_all(fd, encoded)
         os.fsync(fd)
@@ -194,6 +204,9 @@ def verify_audit_log(
     if not _is_strict_int(pinned_seq) or pinned_seq < 0:
         raise VaultIntegrityError("Invalid pinned audit sequence number")
 
+    if audit_path.is_symlink():
+        raise VaultIntegrityError(f"Audit log must not be a symlink: {audit_path}")
+
     if not audit_path.exists():
         if pinned_seq > 0:
             raise VaultIntegrityError("Audit log is missing relative to sealed snapshot")
@@ -209,7 +222,18 @@ def verify_audit_log(
         )
 
     try:
-        raw_bytes = audit_path.read_bytes()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(audit_path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise VaultIntegrityError(f"Audit log must be a regular file: {audit_path}")
+            chunks: list[bytes] = []
+            while chunk := os.read(fd, 65536):
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+        finally:
+            os.close(fd)
     except OSError as exc:
         raise VaultIntegrityError(f"Unable to read audit log: {exc}") from exc
 

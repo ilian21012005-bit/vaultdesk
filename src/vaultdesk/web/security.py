@@ -25,6 +25,8 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("x-frame-options", "DENY"),
     ("referrer-policy", "no-referrer"),
     ("cache-control", "no-store"),
+    ("cross-origin-resource-policy", "same-origin"),
+    ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
 )
 
 STATE_CHANGING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -39,10 +41,11 @@ def validate_loopback_host(host: str) -> None:
 
 
 def is_valid_host_header(host_header: str | None, allowed_hosts: frozenset[str]) -> bool:
-    """Verify the HTTP Host header matches an exact allowed host:port."""
+    """Verify the HTTP Host header matches an exact allowed host:port (case-insensitive)."""
     if not host_header:
         return False
-    return host_header.strip() in allowed_hosts
+    normalized = host_header.strip().lower()
+    return normalized in {h.lower() for h in allowed_hosts}
 
 
 def is_valid_origin_header(origin_header: str | None, allowed_origins: frozenset[str]) -> bool:

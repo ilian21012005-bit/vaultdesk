@@ -33,6 +33,8 @@ class FileTooLargeError(IngestError):
 
 
 def _terminate_process_group(pid: int) -> None:
+    if os.name != "posix":
+        return
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(pid, signal.SIGKILL)
 
@@ -130,8 +132,9 @@ def _read_bounded_streams(
 
     stdout_fd = proc.stdout.fileno()
     stderr_fd = proc.stderr.fileno()
-    os.set_blocking(stdout_fd, False)
-    os.set_blocking(stderr_fd, False)
+    if os.name == "posix":
+        os.set_blocking(stdout_fd, False)
+        os.set_blocking(stderr_fd, False)
 
     selector = selectors.DefaultSelector()
     selector.register(stdout_fd, selectors.EVENT_READ, data="stdout")
